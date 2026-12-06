@@ -8,8 +8,12 @@ use rustine::prelude::*;
 fn work() {
     println!("work: start");
 
-    defer!({ println!("work: cleanup A (registered first)"); });
-    defer!({ println!("work: cleanup B (registered second)"); });
+    defer!({
+        println!("work: cleanup A (registered first)");
+    });
+    defer!({
+        println!("work: cleanup B (registered second)");
+    });
 
     println!("work: doing stuff...");
 

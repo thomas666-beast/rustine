@@ -1,60 +1,34 @@
 //! Runtime helpers for `select!`.
 
-use crate::selector::Selector;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-pub enum ArmResult {
-    Handled,
-    Empty,
-    Closed,
-}
-
-pub enum SelectOutcome {
-    Handled,
-    AllClosed,
-    AllEmpty,
-}
-
-/// Boxed arm closure type. The lifetime `'a` is the borrow scope of anything
-/// the arm body captures.
-pub type Arm<'a> = Box<dyn FnMut(&Selector) -> ArmResult + 'a>;
-
-pub fn try_arms(arms: &mut [Arm<'_>], selector: &Selector) -> SelectOutcome {
-    let n = arms.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    shuffle(&mut order, next_seed());
-
-    let mut any_empty = false;
-    for &i in &order {
-        match arms[i](selector) {
-            ArmResult::Handled => return SelectOutcome::Handled,
-            ArmResult::Empty => any_empty = true,
-            ArmResult::Closed => {}
+/// Per-thread xorshift64*: no shared atomic on the hot path.
+fn next_u64() -> u64 {
+    static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    thread_local! { static STATE: Cell<u64> = const { Cell::new(0) }; }
+    STATE.with(|s| {
+        let mut x = s.get();
+        if x == 0 {
+            let mut z = SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x = (z ^ (z >> 31)) | 1;
         }
-    }
-    if any_empty {
-        SelectOutcome::AllEmpty
-    } else {
-        SelectOutcome::AllClosed
-    }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        s.set(x);
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    })
 }
 
-fn next_seed() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-    let x = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    let mut z = x;
-    z ^= z >> 12;
-    z ^= z << 25;
-    z ^= z >> 27;
-    z.wrapping_mul(0x2545_F491_4F6C_DD1D)
-}
-
-fn shuffle(v: &mut [usize], mut seed: u64) {
+/// Fisher-Yates with multiply-shift (no modulo bias). Used by `select!`.
+#[doc(hidden)]
+#[inline]
+pub fn shuffle(v: &mut [usize]) {
     for i in (1..v.len()).rev() {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let j = (seed as usize) % (i + 1);
+        let j = ((next_u64() as u128 * (i as u128 + 1)) >> 64) as usize;
         v.swap(i, j);
     }
 }
@@ -69,7 +43,9 @@ mod tests {
         let (tx_a, rx_a) = chan!(i32);
         let (tx_b, rx_b) = chan!(i32);
         drop(tx_a);
-        let h = go!(move || { tx_b.send(7); });
+        let h = go!(move || {
+            tx_b.send(7);
+        });
 
         let hit_a = Cell::new(false);
         let got_b = Cell::new(0i32);
@@ -79,7 +55,10 @@ mod tests {
             v = rx_b => { got_b.set(v); }
         }
 
-        assert!(!hit_a.get(), "arm a should not fire: its sender was dropped");
+        assert!(
+            !hit_a.get(),
+            "arm a should not fire: its sender was dropped"
+        );
         assert_eq!(got_b.get(), 7);
         h.join().unwrap();
     }
@@ -100,8 +79,12 @@ mod tests {
                 v = rx_a => { assert_eq!(v, 1); hit_a.set(true); },
                 v = rx_b => { assert_eq!(v, 2); hit_b.set(true); }
             }
-            if hit_a.get() { A_WINS.fetch_add(1, Ordering::Relaxed); }
-            if hit_b.get() { B_WINS.fetch_add(1, Ordering::Relaxed); }
+            if hit_a.get() {
+                A_WINS.fetch_add(1, Ordering::Relaxed);
+            }
+            if hit_b.get() {
+                B_WINS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let a = A_WINS.load(Ordering::Relaxed);
         let b = B_WINS.load(Ordering::Relaxed);
@@ -172,5 +155,46 @@ mod tests {
             _ => {}
         }
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn select_arms_share_mut_and_break() {
+        let (tx_a, rx_a) = chan!(i32, 4);
+        let (tx_b, rx_b) = chan!(i32, 4);
+        for i in 1..=3 {
+            tx_a.try_send(i).unwrap();
+        }
+        tx_b.try_send(10).unwrap();
+        drop(tx_a);
+        drop(tx_b);
+        let mut sum = 0;
+        loop {
+            select! {
+                v = rx_a => { sum += v; },
+                v = rx_b => { sum += v; },
+                _ => { break; }
+            }
+        }
+        assert_eq!(sum, 16);
+    }
+
+    #[test]
+    fn select_is_an_expression() {
+        let (tx, rx) = chan!(u8, 1);
+        tx.try_send(4).unwrap();
+        let doubled = select! { v = rx => { v * 2 } };
+        assert_eq!(doubled, 8);
+    }
+
+    #[test]
+    fn select_blocks_until_send() {
+        let (tx, rx) = chan!(u8);
+        let h = go!(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            tx.send(1);
+        });
+        let got = select! { v = rx => { v } };
+        assert_eq!(got, 1);
+        h.join().unwrap();
     }
 }

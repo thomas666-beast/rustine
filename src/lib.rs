@@ -4,12 +4,11 @@ pub mod chan;
 pub mod runtime;
 pub mod select;
 pub mod selector;
+mod sync;
 
 #[macro_export]
 macro_rules! go {
-    ($body:expr) => {{
-        $crate::runtime::spawn($body)
-    }};
+    ($body:expr) => {{ $crate::runtime::spawn($body) }};
 }
 
 #[macro_export]
@@ -22,70 +21,98 @@ macro_rules! chan {
     };
 }
 
+/// Go-style `select!` over receivers (max 16 arms).
+///
+/// Arm bodies run in the caller's scope, not in closures, so `break`,
+/// `continue`, `return`, `?` and shared `&mut` captures all work. The macro
+/// evaluates to the value of the chosen arm (all arms must share one type).
+///
+/// Without a `_` arm it blocks, and panics if every channel is closed.
+/// With a `_` arm it never blocks; `_` runs when nothing is ready, including
+/// when every channel is closed.
 #[macro_export]
 macro_rules! select {
-    ($($v:ident = $rx:expr => $body:block),+ $(,)? _ => $default:block $(,)?) => {{
-        $crate::select!(@impl
-            arms: [$(($v, $rx, $body))+] ;
-            wait_on_empty: false ;
-            on_idle: { $default }
-        )
-    }};
-    ($($v:ident = $rx:expr => $body:block),+ $(,)?) => {{
-        $crate::select!(@impl
-            arms: [$(($v, $rx, $body))+] ;
-            wait_on_empty: true ;
-            on_idle: {}
-        )
-    }};
-    (@impl arms: [$(($v:ident, $rx:expr, $body:block))+ $(,)?] ;
-            wait_on_empty: $wait:literal ;
-            on_idle: $on_idle:block) => {{
+    (@none $i:tt) => { None };
+
+    (@zip ($($done:tt)*) ($idx:tt $($idxs:tt)*)
+          (($v:ident, $rx:expr, $body:block) $($rest:tt)*) $wait:tt $idle:tt) => {
+        $crate::select!(@zip ($($done)* ($idx, $v, $rx, $body)) ($($idxs)*) ($($rest)*) $wait $idle)
+    };
+    (@zip ($($done:tt)*) ($($idxs:tt)*) () $wait:tt $idle:tt) => {
+        $crate::select!(@emit ($($done)*) $wait $idle)
+    };
+
+    (@emit ($(($idx:tt, $v:ident, $rx:expr, $body:block))+) $wait:tt $idle:tt) => {{
         let selector = $crate::selector::Selector::new();
-        $(
-            $rx.watch_selector(&selector);
-        )+
-        let mut arms: Vec<$crate::select::Arm<'_>> = Vec::new();
-        $(
-            arms.push(Box::new(|sel: &$crate::selector::Selector| {
-                let _ = sel;
-                match $rx.try_recv() {
-                    Ok($v) => { $body; $crate::select::ArmResult::Handled }
-                    Err($crate::chan::TryRecvError::Empty) => $crate::select::ArmResult::Empty,
-                    Err($crate::chan::TryRecvError::Closed) => $crate::select::ArmResult::Closed,
-                }
-            }));
-        )+
-        loop {
+        let rxs = ($(&$rx,)+);
+        $( rxs.$idx.watch_selector(&selector); )+
+        let mut vals = ($($crate::select!(@none $idx),)+);
+
+        #[allow(clippy::never_loop)]
+        let picked: ::core::option::Option<usize> = 'sel: loop {
             let generation_before = selector.generation();
-            match $crate::select::try_arms(&mut arms, &selector) {
-                $crate::select::SelectOutcome::Handled => break,
-                $crate::select::SelectOutcome::AllClosed => {
-                    panic!("select! on all-closed channels");
-                }
-                $crate::select::SelectOutcome::AllEmpty => {
-                    if $wait {
-                        selector.wait(generation_before);
-                    } else {
-                        $on_idle
-                        break;
-                    }
+            let mut order = [$($idx),+];
+            $crate::select::shuffle(&mut order);
+            let mut any_empty = false;
+            for &i in order.iter() {
+                match i {
+                    $(
+                        $idx => match rxs.$idx.try_recv() {
+                            Ok(v) => {
+                                vals.$idx = Some(v);
+                                break 'sel Some($idx);
+                            }
+                            Err($crate::chan::TryRecvError::Empty) => any_empty = true,
+                            Err($crate::chan::TryRecvError::Closed) => {}
+                        },
+                    )+
+                    _ => unreachable!(),
                 }
             }
+            if $wait {
+                if !any_empty {
+                    panic!("select! on all-closed channels");
+                }
+                selector.wait(generation_before);
+            } else {
+                break 'sel None;
+            }
+        };
+
+        match picked {
+            $(
+                Some($idx) => {
+                    let $v = vals.$idx.take().expect("select arm value");
+                    $body
+                }
+            )+
+            Some(_) => unreachable!(),
+            None => $idle,
         }
     }};
+
+    ($($v:ident = $rx:expr => $body:block),+ $(,)? _ => $default:block $(,)?) => {
+        $crate::select!(@zip () (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+            ($(($v, $rx, $body))+) false $default)
+    };
+    ($($v:ident = $rx:expr => $body:block),+ $(,)?) => {
+        $crate::select!(@zip () (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+            ($(($v, $rx, $body))+) true { unreachable!() })
+    };
 }
 
 /// Run a block when the enclosing scope exits. Statement-only.
 #[macro_export]
 macro_rules! defer {
     ($body:expr) => {
-        let _guard = $crate::runtime::defer(|| { $body });
+        let _guard = $crate::runtime::defer(|| $body);
     };
 }
 
 pub mod prelude {
-    pub use crate::chan::{channel, RecvError, Receiver, SendError, Sender, TryRecvError};
+    pub use crate::chan::{
+        Receiver, RecvError, SendError, Sender, TryRecvError, TrySendError, channel,
+    };
     pub use crate::runtime::{CloseOnDrop, JoinHandle, JoinSet};
     pub use crate::selector::Selector;
     pub use crate::{chan, defer, go, select};

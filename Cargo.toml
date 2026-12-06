@@ -2,10 +2,27 @@
 name = "rustine"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Go-style concurrency for Rust: goroutines, channels, select, defer."
+readme = "README.md"
 license = "MIT OR Apache-2.0"
-repository = ""      # fill in if you plan to publish
+# repository = "https://github.com/<you>/rustine"   # add before publishing
 keywords = ["concurrency", "channels", "goroutine", "select"]
 categories = ["concurrency"]
 
 [dependencies]
+
+[dev-dependencies]
+criterion = "0.5"
+crossbeam-channel = "0.5"
+flume = { version = "0.11", default-features = false }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[[bench]]
+name = "channels"
+harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

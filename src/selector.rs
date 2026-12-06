@@ -2,40 +2,35 @@
 //!
 //! Protocol: read `generation()`, poll every arm, and only if all were empty call
 //! `wait(observed)`. Any signal after the read makes `wait` return immediately.
+//!
+//! A `Selector` has a single waiter at a time (the thread or goroutine running
+//! the `select!`). The generation counter is bumped under the same mutex that
+//! guards the waiter slot, so a signal can never slip between the check and
+//! the registration.
 
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::{Duration, Instant};
 
-use crate::sync::{Arc, AtomicU64, Condvar, Mutex, PoisonError};
+use crate::sync::{Arc, AtomicU64, Mutex, PoisonError};
+use crate::waiter::{self, Waiter};
 
-/// Shared state between a `Selector` and the channels it watches.
-///
-/// Both `signal` and `wait` run their critical steps under `state`'s mutex,
-/// so the mutex alone orders them: a waiter either sees the new generation
-/// before sleeping, or is already registered and gets notified. The mutex
-/// holds the count of parked waiters so `signal` can skip the notify syscall
-/// when nobody is parked.
 pub struct SelectorShared {
     generation: AtomicU64,
-    /// Number of threads currently parked in `wait`/`wait_timeout`.
-    waiters: Mutex<usize>,
-    cv: Condvar,
+    waiter: Mutex<Option<Waiter>>,
 }
 
 impl SelectorShared {
     fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
-            waiters: Mutex::new(0),
-            cv: Condvar::new(),
+            waiter: Mutex::new(None),
         }
     }
 
     pub(crate) fn signal(&self) {
-        let waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = self.waiter.lock().unwrap_or_else(PoisonError::into_inner);
         self.generation.fetch_add(1, SeqCst);
-        if *waiters > 0 {
-            self.cv.notify_all();
+        if let Some(w) = slot.take() {
+            w.wake();
         }
     }
 }
@@ -46,9 +41,7 @@ pub struct Selector {
 
 impl Selector {
     pub fn new() -> Self {
-        Self {
-            shared: Arc::new(SelectorShared::new()),
-        }
+        Self { shared: Arc::new(SelectorShared::new()) }
     }
 
     /// Lock-free read. Call it *before* polling the channels.
@@ -58,38 +51,52 @@ impl Selector {
         self.shared.generation.load(SeqCst)
     }
 
-    /// Block until the generation differs from `observed`.
+    /// Block the thread (or park the goroutine) until the generation differs
+    /// from `observed`.
     pub fn wait(&self, observed: u64) {
         let s = &*self.shared;
-        let mut w = s.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-        *w += 1;
-        while s.generation.load(SeqCst) == observed {
-            w = s.cv.wait(w).unwrap_or_else(PoisonError::into_inner);
+        loop {
+            {
+                let mut slot = s.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+                if s.generation.load(SeqCst) != observed {
+                    *slot = None;
+                    return;
+                }
+                *slot = Some(Waiter::current());
+            }
+            waiter::park();
         }
-        *w -= 1;
     }
 
     /// Like `wait`, but gives up after `timeout`. Returns `true` if signalled.
-    pub fn wait_timeout(&self, observed: u64, timeout: Duration) -> bool {
+    /// Only supported on OS threads for now (goroutines need a timer wheel).
+    #[cfg(not(loom))]
+    pub fn wait_timeout(&self, observed: u64, timeout: std::time::Duration) -> bool {
+        use std::time::Instant;
+
+        assert!(
+            !waiter::in_goroutine(),
+            "Selector::wait_timeout is not supported inside goroutines yet"
+        );
         let s = &*self.shared;
         let deadline = Instant::now() + timeout;
-        let mut w = s.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-        *w += 1;
-        let signalled = loop {
-            if s.generation.load(SeqCst) != observed {
-                break true;
+        loop {
+            {
+                let mut slot = s.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+                if s.generation.load(SeqCst) != observed {
+                    *slot = None;
+                    return true;
+                }
+                *slot = Some(Waiter::current());
             }
             let now = Instant::now();
             if now >= deadline {
-                break false;
+                let mut slot = s.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+                *slot = None;
+                return s.generation.load(SeqCst) != observed;
             }
-            w =
-                s.cv.wait_timeout(w, deadline - now)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-        };
-        *w -= 1;
-        signalled
+            std::thread::park_timeout(deadline - now);
+        }
     }
 
     pub(crate) fn shared(&self) -> &Arc<SelectorShared> {

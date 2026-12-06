@@ -1,0 +1,37 @@
+== machine ==
+Linux 7.3.6-arch1-2 x86_64
+CPU(s):                                  2
+Model name:                              11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz
+rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-1)
+go version go1.27.4-X:nodwarf5 linux/amd64
+vm.max_map_count=1048576
+
+== rustine benches ==
+sched/yield_switch      time:   [3.1365 ms 3.2119 ms 3.2979 ms]
+                        thrpt:  [60.645 Melem/s 62.269 Melem/s 63.766 Melem/s]
+                        time:   [+7.4515% +10.234% +12.925%] (p = 0.00 < 0.05)
+                        thrpt:  [-11.445% -9.2836% -6.9348%]
+sched/spawn_10k         time:   [101.44 ms 104.21 ms 107.23 ms]
+                        thrpt:  [93.257 Kelem/s 95.959 Kelem/s 98.576 Kelem/s]
+                        time:   [-0.4283% +2.4516% +5.5987%] (p = 0.12 > 0.05)
+                        thrpt:  [-5.3019% -2.3929% +0.4301%]
+goroutines_buffered_1p1c/rustine
+                        time:   [3.1752 ms 3.2125 ms 3.2515 ms]
+                        thrpt:  [30.755 Melem/s 31.128 Melem/s 31.494 Melem/s]
+                        time:   [+2.4770% +3.9135% +5.4804%] (p = 0.00 < 0.05)
+                        thrpt:  [-5.1957% -3.7661% -2.4171%]
+goroutines_unbuffered_pingpong/rustine
+                        time:   [2.0720 ms 2.1062 ms 2.1427 ms]
+                        thrpt:  [4.6669 Melem/s 4.7479 Melem/s 4.8261 Melem/s]
+                        time:   [+0.7264% +2.6250% +4.3022%] (p = 0.01 < 0.05)
+                        thrpt:  [-4.1248% -2.5579% -0.7212%]
+goroutines_select_2_channels/rustine
+                        time:   [14.094 ms 14.223 ms 14.361 ms]
+                        thrpt:  [6.9634 Melem/s 7.0309 Melem/s 7.0952 Melem/s]
+                        time:   [+1.2405% +2.2593% +3.4434%] (p = 0.00 < 0.05)
+                        thrpt:  [-3.3288% -2.2094% -1.2253%]
+
+== rustine many ==
+-- n=10000
+-- n=30000
+-- n=100000

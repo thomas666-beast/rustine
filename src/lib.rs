@@ -5,6 +5,9 @@ pub mod runtime;
 pub mod select;
 pub mod selector;
 mod sync;
+#[cfg(feature = "coroutines")]
+pub mod sched;
+pub mod waiter;
 
 #[macro_export]
 macro_rules! go {
@@ -43,15 +46,17 @@ macro_rules! select {
     };
 
     (@emit ($(($idx:tt, $v:ident, $rx:expr, $body:block))+) $wait:tt $idle:tt) => {{
-        let selector = $crate::selector::Selector::new();
         let rxs = ($(&$rx,)+);
-        $( rxs.$idx.watch_selector(&selector); )+
         let mut vals = ($($crate::select!(@none $idx),)+);
+        let mut order = [$($idx),+];
+        // Created lazily: only if every arm is empty and we have to block.
+        let mut selector: ::core::option::Option<$crate::selector::Selector> =
+            ::core::option::Option::None;
 
         #[allow(clippy::never_loop)]
         let picked: ::core::option::Option<usize> = 'sel: loop {
-            let generation_before = selector.generation();
-            let mut order = [$($idx),+];
+            // Read before polling so a signal after this point is never missed.
+            let generation_before = selector.as_ref().map_or(0, |s| s.generation());
             $crate::select::shuffle(&mut order);
             let mut any_empty = false;
             for &i in order.iter() {
@@ -73,7 +78,15 @@ macro_rules! select {
                 if !any_empty {
                     panic!("select! on all-closed channels");
                 }
-                selector.wait(generation_before);
+                match selector.as_ref() {
+                    ::core::option::Option::Some(s) => s.wait(generation_before),
+                    ::core::option::Option::None => {
+                        // Register, then loop to poll again before sleeping.
+                        let s = $crate::selector::Selector::new();
+                        $( rxs.$idx.watch_selector(&s); )+
+                        selector = ::core::option::Option::Some(s);
+                    }
+                }
             } else {
                 break 'sel None;
             }

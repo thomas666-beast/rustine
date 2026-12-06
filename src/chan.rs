@@ -1,10 +1,12 @@
-//! Go-style MPMC channels.
+//! Go-style MPMC channels. Blocking operations register a `Waiter` (OS thread
+//! or goroutine) and park, so the same channel works from both.
 
 use std::collections::VecDeque;
 use std::fmt;
 
 use crate::selector::{Selector, SelectorShared};
-use crate::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, SelRef};
+use crate::sync::{Arc, Mutex, MutexGuard, PoisonError, SelRef};
+use crate::waiter::{self, Waiter};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecvError {
@@ -72,6 +74,18 @@ impl std::error::Error for TryRecvError {}
 impl<T> std::error::Error for SendError<T> {}
 impl<T> std::error::Error for TrySendError<T> {}
 
+type WaitQ = VecDeque<(u64, Waiter)>;
+
+#[derive(Clone, Copy)]
+enum Q {
+    /// Receivers waiting for data or close.
+    Recv,
+    /// Buffered senders waiting for space.
+    Send,
+    /// Unbuffered senders waiting for their value to be taken.
+    Ack,
+}
+
 struct Inner<T> {
     /// (ticket, value). Tickets increase monotonically, so a sender knows its
     /// value was taken once the front ticket is greater than its own.
@@ -81,14 +95,37 @@ struct Inner<T> {
     senders: usize,
     receivers: usize,
     next_ticket: u64,
-    // Parked-thread counts: let us skip futex syscalls when nobody waits.
-    recv_waiters: usize,
-    send_waiters: usize,
-    ack_waiters: usize,
+    next_wid: u64,
+    recv_q: WaitQ,
+    send_q: WaitQ,
+    ack_q: WaitQ,
     selectors: Vec<SelRef<SelectorShared>>,
 }
 
 impl<T> Inner<T> {
+    #[inline]
+    fn queue(&mut self, q: Q) -> &mut WaitQ {
+        match q {
+            Q::Recv => &mut self.recv_q,
+            Q::Send => &mut self.send_q,
+            Q::Ack => &mut self.ack_q,
+        }
+    }
+
+    #[inline]
+    fn wake_one(&mut self, q: Q) {
+        if let Some((_, w)) = self.queue(q).pop_front() {
+            w.wake();
+        }
+    }
+
+    #[inline]
+    fn wake_all(&mut self, q: Q) {
+        for (_, w) in self.queue(q).drain(..) {
+            w.wake();
+        }
+    }
+
     #[inline]
     fn wake_selectors(&mut self) {
         if self.selectors.is_empty() {
@@ -114,9 +151,6 @@ impl<T> Inner<T> {
 
 struct Shared<T> {
     inner: Mutex<Inner<T>>,
-    can_recv: Condvar, // data available / closed
-    can_send: Condvar, // buffered: space available
-    acked: Condvar,    // unbuffered: a value was taken
 }
 
 impl<T> Shared<T> {
@@ -126,9 +160,25 @@ impl<T> Shared<T> {
     }
 }
 
-#[inline]
-fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-    cv.wait(g).unwrap_or_else(PoisonError::into_inner)
+/// Register the current thread/goroutine on queue `q`, release the lock, park,
+/// then re-lock and deregister (covers spurious wakeups). The caller must
+/// re-check its condition afterwards.
+fn block_on<'a, T>(
+    sh: &'a Shared<T>,
+    mut g: MutexGuard<'a, Inner<T>>,
+    q: Q,
+) -> MutexGuard<'a, Inner<T>> {
+    let id = g.next_wid;
+    g.next_wid += 1;
+    g.queue(q).push_back((id, Waiter::current()));
+    drop(g);
+    waiter::park();
+    let mut g = sh.lock();
+    let queue = g.queue(q);
+    if let Some(pos) = queue.iter().position(|(i, _)| *i == id) {
+        queue.remove(pos);
+    }
+    g
 }
 
 pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
@@ -140,21 +190,14 @@ pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
             senders: 1,
             receivers: 1,
             next_ticket: 0,
-            recv_waiters: 0,
-            send_waiters: 0,
-            ack_waiters: 0,
+            next_wid: 0,
+            recv_q: VecDeque::new(),
+            send_q: VecDeque::new(),
+            ack_q: VecDeque::new(),
             selectors: Vec::new(),
         }),
-        can_recv: Condvar::new(),
-        can_send: Condvar::new(),
-        acked: Condvar::new(),
     });
-    (
-        Sender {
-            shared: shared.clone(),
-        },
-        Receiver { shared },
-    )
+    (Sender { shared: shared.clone() }, Receiver { shared })
 }
 
 pub struct Sender<T> {
@@ -168,18 +211,14 @@ pub struct Receiver<T> {
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
         self.shared.lock().senders += 1;
-        Sender {
-            shared: self.shared.clone(),
-        }
+        Sender { shared: self.shared.clone() }
     }
 }
 
 impl<T> Clone for Receiver<T> {
     fn clone(&self) -> Self {
         self.shared.lock().receivers += 1;
-        Receiver {
-            shared: self.shared.clone(),
-        }
+        Receiver { shared: self.shared.clone() }
     }
 }
 
@@ -189,9 +228,7 @@ impl<T> Drop for Sender<T> {
         g.senders -= 1;
         if g.senders == 0 {
             g.wake_selectors();
-            if g.recv_waiters > 0 {
-                self.shared.can_recv.notify_all();
-            }
+            g.wake_all(Q::Recv);
         }
     }
 }
@@ -202,12 +239,8 @@ impl<T> Drop for Receiver<T> {
         g.receivers -= 1;
         if g.receivers == 0 {
             // Blocked senders must observe the disconnect.
-            if g.send_waiters > 0 {
-                self.shared.can_send.notify_all();
-            }
-            if g.ack_waiters > 0 {
-                self.shared.acked.notify_all();
-            }
+            g.wake_all(Q::Send);
+            g.wake_all(Q::Ack);
         }
     }
 }
@@ -246,37 +279,31 @@ impl<T> Sender<T> {
             if g.buf.len() < g.cap {
                 g.push(value);
                 g.wake_selectors();
-                if g.recv_waiters > 0 {
-                    sh.can_recv.notify_one();
-                }
+                g.wake_one(Q::Recv);
                 return Ok(());
             }
             if !block {
                 return Err(TrySendError::Full(value));
             }
-            g.send_waiters += 1;
-            g = wait(&sh.can_send, g);
-            g.send_waiters -= 1;
+            g = block_on(sh, g, Q::Send);
         }
     }
 
-    fn handoff(
-        sh: &Shared<T>,
-        mut g: MutexGuard<'_, Inner<T>>,
+    fn handoff<'a>(
+        sh: &'a Shared<T>,
+        mut g: MutexGuard<'a, Inner<T>>,
         value: T,
         block: bool,
     ) -> Result<(), TrySendError<T>> {
         if g.closed || g.receivers == 0 {
             return Err(TrySendError::Closed(value));
         }
-        if !block && g.recv_waiters <= g.buf.len() {
+        if !block && g.recv_q.len() <= g.buf.len() {
             return Err(TrySendError::Full(value));
         }
         let ticket = g.push(value);
         g.wake_selectors();
-        if g.recv_waiters > 0 {
-            sh.can_recv.notify_one();
-        }
+        g.wake_one(Q::Recv);
         if !block {
             return Ok(());
         }
@@ -286,17 +313,11 @@ impl<T> Sender<T> {
                 return Ok(());
             }
             if g.closed || g.receivers == 0 {
-                let pos = g
-                    .buf
-                    .iter()
-                    .position(|(t, _)| *t == ticket)
-                    .expect("ticket queued");
+                let pos = g.buf.iter().position(|(t, _)| *t == ticket).expect("ticket queued");
                 let (_, v) = g.buf.remove(pos).expect("valid index");
                 return Err(TrySendError::Closed(v));
             }
-            g.ack_waiters += 1;
-            g = wait(&sh.acked, g);
-            g.ack_waiters -= 1;
+            g = block_on(sh, g, Q::Ack);
         }
     }
 
@@ -305,10 +326,9 @@ impl<T> Sender<T> {
         let mut g = self.shared.lock();
         g.closed = true;
         g.wake_selectors();
-        drop(g);
-        self.shared.can_recv.notify_all();
-        self.shared.can_send.notify_all();
-        self.shared.acked.notify_all();
+        g.wake_all(Q::Recv);
+        g.wake_all(Q::Send);
+        g.wake_all(Q::Ack);
     }
 }
 
@@ -327,11 +347,9 @@ impl<T> Receiver<T> {
         loop {
             if let Some((_, v)) = g.buf.pop_front() {
                 if g.cap == 0 {
-                    if g.ack_waiters > 0 {
-                        sh.acked.notify_all();
-                    }
-                } else if g.send_waiters > 0 {
-                    sh.can_send.notify_one();
+                    g.wake_all(Q::Ack);
+                } else {
+                    g.wake_one(Q::Send);
                 }
                 return Ok(v);
             }
@@ -341,9 +359,7 @@ impl<T> Receiver<T> {
             if !block {
                 return Err(TryRecvError::Empty);
             }
-            g.recv_waiters += 1;
-            g = wait(&sh.can_recv, g);
-            g.recv_waiters -= 1;
+            g = block_on(sh, g, Q::Recv);
         }
     }
 
@@ -366,7 +382,7 @@ impl<T> Iterator for Receiver<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

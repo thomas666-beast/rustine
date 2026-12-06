@@ -1,24 +1,65 @@
-//! Minimal "goroutine" runtime. Currently `std::thread`-backed.
-//! A coroutine executor may replace this later while keeping the public API stable.
+//! "Goroutine" runtime. Without the `coroutines` feature (or outside
+//! `sched::run`), `go!` spawns an OS thread. Inside `sched::run` with the
+//! feature on, `go!` starts a lightweight goroutine on the current worker.
 
 use std::io;
 
 use crate::chan::Sender;
 
+enum Repr<T> {
+    Thread(std::thread::JoinHandle<T>),
+    #[cfg(feature = "coroutines")]
+    Task(std::sync::Arc<Packet<T>>),
+}
+
+/// Result slot shared between a goroutine and its `JoinHandle`.
+#[cfg(feature = "coroutines")]
+struct Packet<T> {
+    slot: std::sync::Mutex<PacketState<T>>,
+}
+
+#[cfg(feature = "coroutines")]
+struct PacketState<T> {
+    result: Option<std::thread::Result<T>>,
+    waiter: Option<crate::waiter::Waiter>,
+}
+
 /// Handle to a spawned goroutine. Dropping it detaches the goroutine.
 pub struct JoinHandle<T> {
-    inner: std::thread::JoinHandle<T>,
+    repr: Repr<T>,
 }
 
 impl<T> JoinHandle<T> {
     /// Wait for the goroutine; `Err` carries its panic payload.
     pub fn join(self) -> std::thread::Result<T> {
-        self.inner.join()
+        match self.repr {
+            Repr::Thread(h) => h.join(),
+            #[cfg(feature = "coroutines")]
+            Repr::Task(p) => loop {
+                {
+                    let mut s = p.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(r) = s.result.take() {
+                        return r;
+                    }
+                    s.waiter = Some(crate::waiter::Waiter::current());
+                }
+                crate::waiter::park();
+            },
+        }
     }
 
     /// `true` once the goroutine has returned (or panicked).
     pub fn is_finished(&self) -> bool {
-        self.inner.is_finished()
+        match &self.repr {
+            Repr::Thread(h) => h.is_finished(),
+            #[cfg(feature = "coroutines")]
+            Repr::Task(p) => p
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .result
+                .is_some(),
+        }
     }
 }
 
@@ -28,9 +69,39 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    #[cfg(feature = "coroutines")]
+    {
+        if crate::sched::in_goroutine() {
+            return Ok(spawn_task(f));
+        }
+    }
     std::thread::Builder::new()
         .spawn(f)
-        .map(|inner| JoinHandle { inner })
+        .map(|h| JoinHandle { repr: Repr::Thread(h) })
+}
+
+#[cfg(feature = "coroutines")]
+fn spawn_task<F, T>(f: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    let packet = Arc::new(Packet {
+        slot: Mutex::new(PacketState { result: None, waiter: None }),
+    });
+    let p = packet.clone();
+    crate::sched::spawn(move || {
+        let r = catch_unwind(AssertUnwindSafe(f));
+        let mut s = p.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        s.result = Some(r);
+        if let Some(w) = s.waiter.take() {
+            w.wake();
+        }
+    });
+    JoinHandle { repr: Repr::Task(packet) }
 }
 
 /// Spawn a goroutine. Panics if the OS cannot create a thread; use
@@ -80,9 +151,7 @@ pub struct JoinSet<T> {
 
 impl<T> JoinSet<T> {
     pub fn new() -> Self {
-        Self {
-            handles: Vec::new(),
-        }
+        Self { handles: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -147,17 +216,13 @@ mod tests {
                 hits.fetch_add(1, Ordering::Relaxed);
             }));
         }
-        for h in handles {
-            h.join().unwrap();
-        }
+        for h in handles { h.join().unwrap(); }
         assert_eq!(hits.load(Ordering::Relaxed), 8);
     }
 
     #[test]
     fn go_panic_surfaces_on_join() {
-        let h = go!(move || {
-            panic!("boom");
-        });
+        let h = go!(move || { panic!("boom"); });
         assert!(h.join().is_err());
     }
 
@@ -185,9 +250,7 @@ mod tests {
         use std::cell::RefCell;
         let log = RefCell::new(Vec::<&'static str>::new());
         {
-            defer!({
-                log.borrow_mut().push("deferred");
-            });
+            defer!({ log.borrow_mut().push("deferred"); });
             assert!(log.borrow().is_empty());
         }
         assert_eq!(*log.borrow(), vec!["deferred"]);
@@ -198,19 +261,15 @@ mod tests {
         use std::cell::RefCell;
         let log = RefCell::new(Vec::<&'static str>::new());
         {
-            defer!({
-                log.borrow_mut().push("first");
-            });
-            defer!({
-                log.borrow_mut().push("second");
-            });
+            defer!({ log.borrow_mut().push("first"); });
+            defer!({ log.borrow_mut().push("second"); });
         }
         assert_eq!(*log.borrow(), vec!["second", "first"]);
     }
 
     #[test]
     fn close_on_drop_closes() {
-        use crate::chan::{TryRecvError, channel};
+        use crate::chan::{channel, TryRecvError};
         let (tx, rx) = channel::<i32>(0);
         let guarded = crate::runtime::CloseOnDrop(tx);
         drop(guarded);
@@ -235,5 +294,126 @@ mod tests {
         let out = set.join_all_results();
         assert!(out[0].is_ok());
         assert!(out[1].is_err());
+    }
+}
+
+/// Channels, `select!` and `go!` running on the coroutine scheduler.
+#[cfg(all(test, feature = "coroutines"))]
+mod goroutine_tests {
+    use crate::sched::{Options, run, run_with};
+    use crate::{chan, go, select};
+
+    #[test]
+    fn unbuffered_producer_consumer() {
+        run(|| {
+            let (tx, rx) = chan!(u32);
+            let h = go!(move || {
+                for i in 0..100 {
+                    tx.send(i);
+                }
+            });
+            let mut sum = 0;
+            for _ in 0..100 {
+                sum += rx.recv().unwrap();
+            }
+            h.join().unwrap();
+            assert_eq!(sum, 4950);
+        });
+    }
+
+    #[test]
+    fn ping_pong_between_goroutines() {
+        run(|| {
+            let (req_tx, req_rx) = chan!(u32);
+            let (resp_tx, resp_rx) = chan!(u32);
+            let h = go!(move || {
+                for v in req_rx {
+                    resp_tx.send(v + 1);
+                }
+            });
+            let mut sum = 0;
+            for i in 0..1000 {
+                req_tx.send(i);
+                sum += resp_rx.recv().unwrap();
+            }
+            drop(req_tx);
+            h.join().unwrap();
+            assert_eq!(sum, (0..1000).map(|i| i + 1).sum::<u32>());
+        });
+    }
+
+    #[test]
+    fn many_goroutines_fan_in() {
+        run(|| {
+            const N: u32 = 2000;
+            let (tx, rx) = chan!(u32, 16);
+            let mut handles = Vec::new();
+            for i in 0..N {
+                let tx = tx.clone();
+                handles.push(go!(move || tx.send(i)));
+            }
+            drop(tx);
+            let total: u64 = rx.map(u64::from).sum();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(total, (0..N as u64).sum::<u64>());
+        });
+    }
+
+    #[test]
+    fn select_between_goroutine_producers() {
+        run(|| {
+            let (tx_a, rx_a) = chan!(u32, 4);
+            let (tx_b, rx_b) = chan!(u32, 4);
+            let (pa, pb) = (tx_a.clone(), tx_b.clone());
+            let ha = go!(move || (0..50).for_each(|i| pa.send(i)));
+            let hb = go!(move || (0..50).for_each(|i| pb.send(i)));
+            let mut sum = 0;
+            for _ in 0..100 {
+                select! {
+                    v = rx_a => { sum += v; },
+                    v = rx_b => { sum += v; }
+                }
+            }
+            ha.join().unwrap();
+            hb.join().unwrap();
+            drop((tx_a, tx_b));
+            assert_eq!(sum, 2 * (0..50).sum::<u32>());
+        });
+    }
+
+    #[test]
+    fn goroutine_panic_is_caught_by_join() {
+        run(|| {
+            let h = go!(move || {
+                if true {
+                    panic!("boom");
+                }
+            });
+            assert!(h.join().is_err());
+        });
+    }
+
+    #[test]
+    fn os_thread_feeds_a_goroutine() {
+        let (tx, rx) = chan!(u32);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            tx.send(99);
+        });
+        run_with(Options { detect_deadlock: false }, move || {
+            assert_eq!(rx.recv().unwrap(), 99);
+        });
+        t.join().unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "deadlock")]
+    fn blocked_on_channel_is_a_deadlock() {
+        run(|| {
+            let (_tx, rx) = chan!(u8);
+            let _ = rx.recv();
+        });
     }
 }

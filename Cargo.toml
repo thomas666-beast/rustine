@@ -1,0 +1,11 @@
+[package]
+name = "rustine"
+version = "0.1.0"
+edition = "2024"
+description = "Go-style concurrency for Rust: goroutines, channels, select, defer."
+license = "MIT OR Apache-2.0"
+repository = ""      # fill in if you plan to publish
+keywords = ["concurrency", "channels", "goroutine", "select"]
+categories = ["concurrency"]
+
+[dependencies]

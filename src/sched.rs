@@ -140,13 +140,19 @@ impl Waker {
         loop {
             match h.state.load(Acquire) {
                 PARKED => {
-                    if h.state.compare_exchange(PARKED, QUEUED, AcqRel, Acquire).is_ok() {
+                    if h.state
+                        .compare_exchange(PARKED, QUEUED, AcqRel, Acquire)
+                        .is_ok()
+                    {
                         schedule(h);
                         return;
                     }
                 }
                 RUNNING => {
-                    if h.state.compare_exchange(RUNNING, NOTIFIED, AcqRel, Acquire).is_ok() {
+                    if h.state
+                        .compare_exchange(RUNNING, NOTIFIED, AcqRel, Acquire)
+                        .is_ok()
+                    {
                         return;
                     }
                 }
@@ -187,7 +193,10 @@ pub fn in_goroutine() -> bool {
 
 fn suspend(sig: Signal) {
     let y = YIELDER.with(|c| c.get());
-    assert!(in_goroutine() && !y.is_null(), "not running inside a goroutine");
+    assert!(
+        in_goroutine() && !y.is_null(),
+        "not running inside a goroutine"
+    );
     // SAFETY: `y` is the Yielder of the coroutine executing on this thread
     // right now (set when it started and restored below after every resume).
     // It is valid while that coroutine's stack is alive, and we are on it.
@@ -211,7 +220,10 @@ pub fn park() {
 /// Waker for the goroutine that is running right now.
 pub fn current_waker() -> Waker {
     let p = CURRENT.with(|c| c.get());
-    assert!(in_goroutine() && !p.is_null(), "not running inside a goroutine");
+    assert!(
+        in_goroutine() && !p.is_null(),
+        "not running inside a goroutine"
+    );
     // SAFETY: `p` was produced by `Arc::as_ptr` on the `Arc<TaskHandle>` that
     // the run loop holds for the entire duration of this resume, so the
     // strong count is at least 1 and the allocation is live.
@@ -230,7 +242,11 @@ pub fn wake_at(deadline: Instant) {
         .expect("sched::wake_at called outside sched::run");
     let seq = l.timer_seq.get();
     l.timer_seq.set(seq + 1);
-    l.timers.borrow_mut().push(Timer { deadline, seq, waker });
+    l.timers.borrow_mut().push(Timer {
+        deadline,
+        seq,
+        waker,
+    });
 }
 
 /// Park only this goroutine for at least `d`; other goroutines keep running.
@@ -294,7 +310,9 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { detect_deadlock: true }
+        Self {
+            detect_deadlock: true,
+        }
     }
 }
 
@@ -421,7 +439,10 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
                         }
                         shared.sleeping.store(true, Release);
                         while inbox.is_empty() {
-                            inbox = shared.cv.wait(inbox).unwrap_or_else(PoisonError::into_inner);
+                            inbox = shared
+                                .cv
+                                .wait(inbox)
+                                .unwrap_or_else(PoisonError::into_inner);
                         }
                         shared.sleeping.store(false, Release);
                     }
@@ -449,7 +470,10 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
             }
             CoroutineResult::Yield(Signal::Park) => {
                 local.tasks.borrow_mut()[h.id] = Some(co);
-                if h.state.compare_exchange(RUNNING, PARKED, AcqRel, Acquire).is_err() {
+                if h.state
+                    .compare_exchange(RUNNING, PARKED, AcqRel, Acquire)
+                    .is_err()
+                {
                     // NOTIFIED while running: do not sleep.
                     h.state.store(QUEUED, Release);
                     local.ready.borrow_mut().push_back(h);
@@ -540,11 +564,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             w.wake();
         });
-        run_with(Options { detect_deadlock: false }, move || {
-            tx.send(current_waker()).unwrap();
-            park();
-            d.store(true, Ordering::SeqCst);
-        });
+        run_with(
+            Options {
+                detect_deadlock: false,
+            },
+            move || {
+                tx.send(current_waker()).unwrap();
+                park();
+                d.store(true, Ordering::SeqCst);
+            },
+        );
         t.join().unwrap();
         assert!(done.load(Ordering::SeqCst));
     }
@@ -560,14 +589,19 @@ mod tests {
                 w.wake();
             }
         });
-        run_with(Options { detect_deadlock: false }, move || {
-            for _ in 0..N {
-                tx.send(current_waker()).unwrap();
-                park();
-            }
-            d.store(true, Ordering::SeqCst);
-            drop(tx);
-        });
+        run_with(
+            Options {
+                detect_deadlock: false,
+            },
+            move || {
+                for _ in 0..N {
+                    tx.send(current_waker()).unwrap();
+                    park();
+                }
+                d.store(true, Ordering::SeqCst);
+                drop(tx);
+            },
+        );
         t.join().unwrap();
         assert!(done.load(Ordering::SeqCst));
     }

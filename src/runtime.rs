@@ -39,7 +39,10 @@ impl<T> JoinHandle<T> {
             #[cfg(feature = "coroutines")]
             Repr::Task(p) => loop {
                 {
-                    let mut s = p.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut s = p
+                        .slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(r) = s.result.take() {
                         return r;
                     }
@@ -77,9 +80,9 @@ where
             return Ok(spawn_task(f));
         }
     }
-    std::thread::Builder::new()
-        .spawn(f)
-        .map(|h| JoinHandle { repr: Repr::Thread(h) })
+    std::thread::Builder::new().spawn(f).map(|h| JoinHandle {
+        repr: Repr::Thread(h),
+    })
 }
 
 #[cfg(feature = "coroutines")]
@@ -92,7 +95,10 @@ where
     use std::sync::{Arc, Mutex, PoisonError};
 
     let packet = Arc::new(Packet {
-        slot: Mutex::new(PacketState { result: None, waiter: None }),
+        slot: Mutex::new(PacketState {
+            result: None,
+            waiter: None,
+        }),
     });
     let p = packet.clone();
     crate::sched::spawn(move || {
@@ -103,7 +109,9 @@ where
             w.wake();
         }
     });
-    JoinHandle { repr: Repr::Task(packet) }
+    JoinHandle {
+        repr: Repr::Task(packet),
+    }
 }
 
 /// Spawn a goroutine. Panics if the OS cannot create a thread; use
@@ -153,7 +161,9 @@ pub struct JoinSet<T> {
 
 impl<T> JoinSet<T> {
     pub fn new() -> Self {
-        Self { handles: Vec::new() }
+        Self {
+            handles: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -242,13 +252,17 @@ mod tests {
                 hits.fetch_add(1, Ordering::Relaxed);
             }));
         }
-        for h in handles { h.join().unwrap(); }
+        for h in handles {
+            h.join().unwrap();
+        }
         assert_eq!(hits.load(Ordering::Relaxed), 8);
     }
 
     #[test]
     fn go_panic_surfaces_on_join() {
-        let h = go!(move || { panic!("boom"); });
+        let h = go!(move || {
+            panic!("boom");
+        });
         assert!(h.join().is_err());
     }
 
@@ -276,7 +290,9 @@ mod tests {
         use std::cell::RefCell;
         let log = RefCell::new(Vec::<&'static str>::new());
         {
-            defer!({ log.borrow_mut().push("deferred"); });
+            defer!({
+                log.borrow_mut().push("deferred");
+            });
             assert!(log.borrow().is_empty());
         }
         assert_eq!(*log.borrow(), vec!["deferred"]);
@@ -287,15 +303,19 @@ mod tests {
         use std::cell::RefCell;
         let log = RefCell::new(Vec::<&'static str>::new());
         {
-            defer!({ log.borrow_mut().push("first"); });
-            defer!({ log.borrow_mut().push("second"); });
+            defer!({
+                log.borrow_mut().push("first");
+            });
+            defer!({
+                log.borrow_mut().push("second");
+            });
         }
         assert_eq!(*log.borrow(), vec!["second", "first"]);
     }
 
     #[test]
     fn close_on_drop_closes() {
-        use crate::chan::{channel, TryRecvError};
+        use crate::chan::{TryRecvError, channel};
         let (tx, rx) = channel::<i32>(0);
         let guarded = crate::runtime::CloseOnDrop(tx);
         drop(guarded);
@@ -428,9 +448,14 @@ mod goroutine_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             tx.send(99);
         });
-        run_with(Options { detect_deadlock: false }, move || {
-            assert_eq!(rx.recv().unwrap(), 99);
-        });
+        run_with(
+            Options {
+                detect_deadlock: false,
+            },
+            move || {
+                assert_eq!(rx.recv().unwrap(), 99);
+            },
+        );
         t.join().unwrap();
     }
 

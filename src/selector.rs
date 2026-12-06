@@ -41,7 +41,9 @@ pub struct Selector {
 
 impl Selector {
     pub fn new() -> Self {
-        Self { shared: Arc::new(SelectorShared::new()) }
+        Self {
+            shared: Arc::new(SelectorShared::new()),
+        }
     }
 
     /// Lock-free read. Call it *before* polling the channels.

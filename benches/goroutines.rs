@@ -100,5 +100,10 @@ fn select_two_channels(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, buffered_1p1c, unbuffered_pingpong, select_two_channels);
+criterion_group!(
+    benches,
+    buffered_1p1c,
+    unbuffered_pingpong,
+    select_two_channels
+);
 criterion_main!(benches);

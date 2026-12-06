@@ -197,7 +197,12 @@ pub fn channel<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
             selectors: Vec::new(),
         }),
     });
-    (Sender { shared: shared.clone() }, Receiver { shared })
+    (
+        Sender {
+            shared: shared.clone(),
+        },
+        Receiver { shared },
+    )
 }
 
 pub struct Sender<T> {
@@ -211,14 +216,18 @@ pub struct Receiver<T> {
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
         self.shared.lock().senders += 1;
-        Sender { shared: self.shared.clone() }
+        Sender {
+            shared: self.shared.clone(),
+        }
     }
 }
 
 impl<T> Clone for Receiver<T> {
     fn clone(&self) -> Self {
         self.shared.lock().receivers += 1;
-        Receiver { shared: self.shared.clone() }
+        Receiver {
+            shared: self.shared.clone(),
+        }
     }
 }
 
@@ -313,7 +322,11 @@ impl<T> Sender<T> {
                 return Ok(());
             }
             if g.closed || g.receivers == 0 {
-                let pos = g.buf.iter().position(|(t, _)| *t == ticket).expect("ticket queued");
+                let pos = g
+                    .buf
+                    .iter()
+                    .position(|(t, _)| *t == ticket)
+                    .expect("ticket queued");
                 let (_, v) = g.buf.remove(pos).expect("valid index");
                 return Err(TrySendError::Closed(v));
             }

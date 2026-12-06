@@ -22,6 +22,25 @@ use corosensei::stack::{Stack, StackPointer};
 /// Stacks mapped per `mmap` call.
 const STACKS_PER_CHUNK: usize = 64;
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "solaris",
+    target_os = "illumos"
+))]
+const NORESERVE: libc::c_int = libc::MAP_NORESERVE;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "solaris",
+    target_os = "illumos"
+)))]
+const NORESERVE: libc::c_int = 0;
+
 /// A stack carved out of an [`Arena`]. It does not own its memory: the arena
 /// must outlive every coroutine that runs on it (the scheduler guarantees this
 /// by keeping the arena in its worker state, dropped after all tasks).
@@ -61,7 +80,10 @@ impl Arena {
             .filter(|p| *p > 0)
             .unwrap_or(4096);
         let usable = usable.div_ceil(page) * page;
-        assert!(usable >= 16 * 1024, "goroutine stacks must be at least 16 KiB");
+        assert!(
+            usable >= 16 * 1024,
+            "goroutine stacks must be at least 16 KiB"
+        );
         Self {
             guard: page,
             slot: page + usable,
@@ -81,7 +103,10 @@ impl Arena {
         // live until the arena is dropped.
         let rc = unsafe { libc::mprotect(lo as *mut libc::c_void, self.guard, libc::PROT_NONE) };
         if rc != 0 {
-            panic!("failed to protect stack guard page: {}", io::Error::last_os_error());
+            panic!(
+                "failed to protect stack guard page: {}",
+                io::Error::last_os_error()
+            );
         }
         ArenaStack {
             base: StackPointer::new(lo + self.slot).expect("non-null stack base"),
@@ -99,13 +124,16 @@ impl Arena {
                 ptr::null_mut(),
                 total,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | NORESERVE,
                 -1,
                 0,
             )
         };
         if p == libc::MAP_FAILED {
-            panic!("failed to map goroutine stacks: {}", io::Error::last_os_error());
+            panic!(
+                "failed to map goroutine stacks: {}",
+                io::Error::last_os_error()
+            );
         }
         #[cfg(target_os = "linux")]
         // SAFETY: (p, total) is the mapping created above. Best effort, so the result is ignored.
@@ -147,7 +175,10 @@ mod tests {
         for s in &v {
             assert_eq!(s.base.get() % 16, 0);
             assert_eq!(s.limit.get() % 16, 0);
-            assert!(s.base.get() - s.limit.get() > usable, "guard page must be included");
+            assert!(
+                s.base.get() - s.limit.get() > usable,
+                "guard page must be included"
+            );
         }
         assert!(arena.chunks.len() >= 4);
     }

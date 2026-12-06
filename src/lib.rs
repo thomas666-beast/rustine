@@ -9,6 +9,8 @@ mod sync;
 pub mod sched;
 pub mod waiter;
 
+pub use crate::runtime::{CloseOnDrop, JoinHandle, JoinSet, after, sleep};
+
 #[macro_export]
 macro_rules! go {
     ($body:expr) => {{ $crate::runtime::spawn($body) }};

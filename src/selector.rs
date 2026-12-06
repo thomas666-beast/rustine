@@ -69,15 +69,12 @@ impl Selector {
     }
 
     /// Like `wait`, but gives up after `timeout`. Returns `true` if signalled.
-    /// Only supported on OS threads for now (goroutines need a timer wheel).
+    /// Works on OS threads and, with the `coroutines` feature, inside goroutines
+    /// (where only the calling goroutine sleeps).
     #[cfg(not(loom))]
     pub fn wait_timeout(&self, observed: u64, timeout: std::time::Duration) -> bool {
         use std::time::Instant;
 
-        assert!(
-            !waiter::in_goroutine(),
-            "Selector::wait_timeout is not supported inside goroutines yet"
-        );
         let s = &*self.shared;
         let deadline = Instant::now() + timeout;
         loop {
@@ -95,6 +92,14 @@ impl Selector {
                 *slot = None;
                 return s.generation.load(SeqCst) != observed;
             }
+            #[cfg(feature = "coroutines")]
+            {
+                if waiter::in_goroutine() {
+                    crate::sched::wake_at(deadline);
+                    waiter::park();
+                    continue;
+                }
+            }
             std::thread::park_timeout(deadline - now);
         }
     }
@@ -107,5 +112,22 @@ impl Selector {
 impl Default for Selector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, not(loom), feature = "coroutines"))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn wait_timeout_expires_inside_a_goroutine() {
+        let sel = Selector::new();
+        let observed = sel.generation();
+        let start = Instant::now();
+        crate::sched::run(move || {
+            assert!(!sel.wait_timeout(observed, Duration::from_millis(30)));
+        });
+        assert!(start.elapsed() >= Duration::from_millis(30));
     }
 }

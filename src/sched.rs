@@ -8,21 +8,26 @@
 //! `Arc<TaskHandle>` made of atomics plus a mutex-protected inbox) crosses
 //! threads, so wakers are `Send + Sync` and can be woken from anywhere.
 //!
-//! Hot-path design: tasks live in a slab (no hashing), finished goroutines
-//! return their stack to a pool (no mmap/munmap per spawn), same-worker wakes
-//! skip every lock, and the cross-thread inbox is only locked when the atomic
-//! `pending` flag says something is waiting.
+//! Hot-path design: tasks live in a slab (no hashing); a spawned goroutine owns
+//! no stack until it first runs, and finished goroutines return their stack to
+//! a pool; same-worker wakes skip every lock; the cross-thread inbox is only
+//! locked when the atomic `pending` flag says something is waiting.
+//!
+//! Timers: [`sleep`] and [`wake_at`] use a per-worker deadline heap. An idle
+//! worker sleeps until the earliest deadline.
 //!
 //! Like Go, `run` reports a deadlock when goroutines are alive but none can
-//! run. Use [`run_with`] with `detect_deadlock: false` if other OS threads may
-//! still wake goroutines.
+//! run and no timer is pending. Use [`run_with`] with `detect_deadlock: false`
+//! if other OS threads may still wake goroutines.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
@@ -46,6 +51,7 @@ const NOTIFIED: u8 = 3;
 const DONE: u8 = 4;
 
 type Co = Coroutine<(), Signal, ()>;
+type Body = Box<dyn FnOnce()>;
 
 /// Cross-thread part of a worker: where foreign threads deliver wakeups.
 struct WorkerShared {
@@ -58,30 +64,54 @@ struct WorkerShared {
 }
 
 struct TaskHandle {
-    /// Slab index of the coroutine. Reused after the task finishes, which is
-    /// safe: a finished handle is `DONE` and can never be scheduled again.
+    /// Slab index. Reused after the task finishes, which is safe: a finished
+    /// handle is `DONE` and can never be scheduled again.
     id: usize,
     state: AtomicU8,
     worker: Arc<WorkerShared>,
 }
 
-enum Slot {
-    Empty,
-    /// Spawned but not started: no stack allocated yet.
-    New(Box<dyn FnOnce()>),
-    /// Started coroutine, currently suspended.
-    Parked(Co),
+/// A pending wakeup. Ordered so the *earliest* deadline is the heap's top.
+struct Timer {
+    deadline: Instant,
+    seq: u64,
+    waker: Waker,
+}
+
+impl PartialEq for Timer {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for Timer {}
+impl PartialOrd for Timer {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Timer {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then(other.seq.cmp(&self.seq))
+    }
 }
 
 /// Worker-thread-local state. Never shared: it owns the (non-`Send`) coroutines.
 struct Local {
     shared: Arc<WorkerShared>,
     ready: RefCell<VecDeque<Arc<TaskHandle>>>,
-    tasks: RefCell<Vec<Slot>>,
+    /// Started, suspended coroutines. Kept as plain `Option<Co>` so the
+    /// switch path stays as cheap as possible.
+    tasks: RefCell<Vec<Option<Co>>>,
+    /// Spawned-but-not-started bodies (no stack yet). Same indices as `tasks`.
+    bodies: RefCell<Vec<Option<Body>>>,
     free: RefCell<Vec<usize>>,
     stacks: RefCell<Vec<DefaultStack>>,
+    timers: RefCell<BinaryHeap<Timer>>,
+    timer_seq: Cell<u64>,
     live: Cell<usize>,
-    
 }
 
 thread_local! {
@@ -186,7 +216,34 @@ pub fn current_waker() -> Waker {
     }
 }
 
-fn start(l: &Local, f: Box<dyn FnOnce()>) -> Co {
+/// Arrange for the current goroutine to be woken at `deadline`. Pair it with
+/// [`park`] inside a loop that re-checks the clock: wakeups can be spurious.
+pub fn wake_at(deadline: Instant) {
+    let waker = current_waker();
+    let l = LOCAL
+        .with(|l| l.borrow().clone())
+        .expect("sched::wake_at called outside sched::run");
+    let seq = l.timer_seq.get();
+    l.timer_seq.set(seq + 1);
+    l.timers.borrow_mut().push(Timer { deadline, seq, waker });
+}
+
+/// Park only this goroutine for at least `d`; other goroutines keep running.
+pub fn sleep(d: Duration) {
+    let deadline = Instant::now() + d;
+    while Instant::now() < deadline {
+        wake_at(deadline);
+        park();
+    }
+}
+
+/// Build the coroutine for a goroutine that is about to run for the first time.
+#[cold]
+#[inline(never)]
+fn start(l: &Local, id: usize) -> Co {
+    let f = l.bodies.borrow_mut()[id]
+        .take()
+        .expect("scheduled task has no body");
     let stack = l
         .stacks
         .borrow_mut()
@@ -209,11 +266,12 @@ pub fn spawn<F: FnOnce() + 'static>(f: F) {
         Some(i) => i,
         None => {
             let mut t = l.tasks.borrow_mut();
-            t.push(Slot::Empty);
+            t.push(None);
+            l.bodies.borrow_mut().push(None);
             t.len() - 1
         }
     };
-    l.tasks.borrow_mut()[id] = Slot::New(Box::new(f));
+    l.bodies.borrow_mut()[id] = Some(Box::new(f));
     let handle = Arc::new(TaskHandle {
         id,
         state: AtomicU8::new(QUEUED),
@@ -255,6 +313,34 @@ impl Drop for Reset {
     }
 }
 
+/// Wake every goroutine whose timer has expired.
+#[inline]
+fn fire_timers(l: &Local) {
+    if l.timers.borrow().is_empty() {
+        return;
+    }
+    fire_due(l);
+}
+
+#[cold]
+#[inline(never)]
+fn fire_due(l: &Local) {
+    let now = Instant::now();
+    loop {
+        let due = {
+            let mut t = l.timers.borrow_mut();
+            match t.peek() {
+                Some(top) if top.deadline <= now => t.pop(),
+                _ => None,
+            }
+        };
+        match due {
+            Some(t) => t.waker.wake(),
+            None => break,
+        }
+    }
+}
+
 /// Run `main` as the first goroutine until every goroutine has finished.
 pub fn run<F: FnOnce() + 'static>(main: F) {
     run_with(Options::default(), main);
@@ -271,8 +357,11 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
         shared: shared.clone(),
         ready: RefCell::new(VecDeque::new()),
         tasks: RefCell::new(Vec::new()),
+        bodies: RefCell::new(Vec::new()),
         free: RefCell::new(Vec::new()),
         stacks: RefCell::new(Vec::new()),
+        timers: RefCell::new(BinaryHeap::new()),
+        timer_seq: Cell::new(0),
         live: Cell::new(0),
     });
     LOCAL.with(|c| {
@@ -285,6 +374,8 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
     spawn(main);
 
     loop {
+        fire_timers(&local);
+
         if shared.pending.load(Acquire) {
             let mut inbox = shared.inbox.lock().unwrap_or_else(PoisonError::into_inner);
             local.ready.borrow_mut().extend(inbox.drain(..));
@@ -296,30 +387,48 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
             if local.live.get() == 0 {
                 break;
             }
+            let next_deadline = local.timers.borrow().peek().map(|t| t.deadline);
             let mut inbox = shared.inbox.lock().unwrap_or_else(PoisonError::into_inner);
             if inbox.is_empty() {
-                if opts.detect_deadlock {
-                    drop(inbox);
-                    panic!(
-                        "all goroutines are asleep - deadlock! ({} blocked)",
-                        local.live.get()
-                    );
+                match next_deadline {
+                    Some(deadline) => {
+                        // A timer is pending: sleep until it is due (or woken).
+                        let now = Instant::now();
+                        if deadline > now {
+                            shared.sleeping.store(true, Release);
+                            let (guard, _) = shared
+                                .cv
+                                .wait_timeout(inbox, deadline - now)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            inbox = guard;
+                            shared.sleeping.store(false, Release);
+                        }
+                        drop(inbox);
+                    }
+                    None => {
+                        if opts.detect_deadlock {
+                            drop(inbox);
+                            panic!(
+                                "all goroutines are asleep - deadlock! ({} blocked)",
+                                local.live.get()
+                            );
+                        }
+                        shared.sleeping.store(true, Release);
+                        while inbox.is_empty() {
+                            inbox = shared.cv.wait(inbox).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        shared.sleeping.store(false, Release);
+                    }
                 }
-                shared.sleeping.store(true, Release);
-                while inbox.is_empty() {
-                    inbox = shared.cv.wait(inbox).unwrap_or_else(PoisonError::into_inner);
-                }
-                shared.sleeping.store(false, Release);
             }
             continue;
         };
 
         h.state.store(RUNNING, Release);
-        let slot = std::mem::replace(&mut local.tasks.borrow_mut()[h.id], Slot::Empty);
-        let mut co = match slot {
-            Slot::Parked(co) => co,
-            Slot::New(f) => start(&local, f),
-            Slot::Empty => unreachable!("scheduled task has no body"),
+        let parked = local.tasks.borrow_mut()[h.id].take();
+        let mut co = match parked {
+            Some(co) => co,
+            None => start(&local, h.id),
         };
         CURRENT.with(|c| c.set(Arc::as_ptr(&h)));
         IN_CO.with(|c| c.set(true));
@@ -328,12 +437,12 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
 
         match res {
             CoroutineResult::Yield(Signal::Yield) => {
-                local.tasks.borrow_mut()[h.id] = Slot::Parked(co);
+                local.tasks.borrow_mut()[h.id] = Some(co);
                 h.state.store(QUEUED, Release);
                 local.ready.borrow_mut().push_back(h);
             }
             CoroutineResult::Yield(Signal::Park) => {
-                local.tasks.borrow_mut()[h.id] = Slot::Parked(co);
+                local.tasks.borrow_mut()[h.id] = Some(co);
                 if h.state.compare_exchange(RUNNING, PARKED, AcqRel, Acquire).is_err() {
                     // NOTIFIED while running: do not sleep.
                     h.state.store(QUEUED, Release);
@@ -357,7 +466,6 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
     #[test]
     fn waker_is_send_and_sync() {
@@ -502,6 +610,51 @@ mod tests {
             }
         });
         assert_eq!(count.get(), 100_000);
+    }
+
+    #[test]
+    fn sleep_parks_only_the_sleeper() {
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let l = log.clone();
+        let start = Instant::now();
+        run(move || {
+            let a = l.clone();
+            spawn(move || {
+                sleep(Duration::from_millis(40));
+                a.borrow_mut().push("a-done");
+            });
+            let b = l.clone();
+            spawn(move || b.borrow_mut().push("b-done"));
+        });
+        assert_eq!(*log.borrow(), vec!["b-done", "a-done"]);
+        assert!(start.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn timers_fire_in_deadline_order() {
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let l = log.clone();
+        run(move || {
+            for (name, ms) in [("c", 60u64), ("a", 20), ("b", 40)] {
+                let l = l.clone();
+                spawn(move || {
+                    sleep(Duration::from_millis(ms));
+                    l.borrow_mut().push(name);
+                });
+            }
+        });
+        assert_eq!(*log.borrow(), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn pending_timer_is_not_a_deadlock() {
+        let done = Rc::new(Cell::new(false));
+        let d = done.clone();
+        run(move || {
+            sleep(Duration::from_millis(30));
+            d.set(true);
+        });
+        assert!(done.get());
     }
 
     #[test]

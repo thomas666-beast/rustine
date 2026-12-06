@@ -4,7 +4,9 @@
 
 use std::io;
 
-use crate::chan::Sender;
+use std::time::{Duration, Instant};
+
+use crate::chan::{Receiver, Sender};
 
 enum Repr<T> {
     Thread(std::thread::JoinHandle<T>),
@@ -189,6 +191,30 @@ impl<T> Default for JoinSet<T> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Pause the current goroutine for `d`. Inside `sched::run` only this
+/// goroutine sleeps; elsewhere it sleeps the OS thread.
+pub fn sleep(d: Duration) {
+    #[cfg(feature = "coroutines")]
+    {
+        if crate::sched::in_goroutine() {
+            crate::sched::sleep(d);
+            return;
+        }
+    }
+    std::thread::sleep(d);
+}
+
+/// A channel that receives one value after `d` (Go's `time.After`).
+/// Note: inside `sched::run`, the timer goroutine keeps `run` alive until it fires.
+pub fn after(d: Duration) -> Receiver<Instant> {
+    let (tx, rx) = crate::chan::channel(1);
+    let _ = spawn(move || {
+        sleep(d);
+        let _ = tx.send_checked(Instant::now());
+    });
+    rx
 }
 
 #[cfg(test)]
@@ -414,6 +440,37 @@ mod goroutine_tests {
         run(|| {
             let (_tx, rx) = chan!(u8);
             let _ = rx.recv();
+        });
+    }
+
+    #[test]
+    fn select_timeout_with_after() {
+        use std::time::{Duration, Instant};
+        run(|| {
+            let (_tx, rx) = chan!(u8);
+            let timeout = crate::runtime::after(Duration::from_millis(20));
+            let start = Instant::now();
+            let timed_out = select! {
+                v = rx => { let _ = v; false },
+                t = timeout => { let _ = t; true }
+            };
+            assert!(timed_out);
+            assert!(start.elapsed() >= Duration::from_millis(20));
+        });
+    }
+
+    #[test]
+    fn message_beats_timeout() {
+        use std::time::Duration;
+        run(|| {
+            let (tx, rx) = chan!(u8, 1);
+            tx.send(7);
+            let timeout = crate::runtime::after(Duration::from_millis(100));
+            let got = select! {
+                v = rx => { v },
+                t = timeout => { let _ = t; 0 }
+            };
+            assert_eq!(got, 7);
         });
     }
 }

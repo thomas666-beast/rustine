@@ -1,4 +1,4 @@
-//! Stackful-coroutine scheduler (experimental, feature `coroutines`).
+//! Stackful-coroutine scheduler (experimental, feature `coroutines`, Unix only).
 //!
 //! Goroutines are coroutines on small lazily-committed stacks. A blocked
 //! goroutine *parks* (suspends without being re-queued) until a `Waker` wakes it.
@@ -9,9 +9,10 @@
 //! threads, so wakers are `Send + Sync` and can be woken from anywhere.
 //!
 //! Hot-path design: tasks live in a slab (no hashing); a spawned goroutine owns
-//! no stack until it first runs, and finished goroutines return their stack to
-//! a pool; same-worker wakes skip every lock; the cross-thread inbox is only
-//! locked when the atomic `pending` flag says something is waiting.
+//! no stack until it first runs; stacks come from a chunked arena and finished
+//! goroutines return theirs to a pool; same-worker wakes skip every lock; the
+//! cross-thread inbox is only locked when the atomic `pending` flag says
+//! something is waiting.
 //!
 //! Timers: [`sleep`] and [`wake_at`] use a per-worker deadline heap. An idle
 //! worker sleeps until the earliest deadline.
@@ -29,13 +30,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 
-/// Virtual stack size per goroutine. Pages are committed lazily by the OS.
+use crate::arena::{Arena, ArenaStack};
+
+/// Usable stack size per goroutine. Pages are committed lazily by the OS.
 const STACK_SIZE: usize = 256 * 1024;
-/// Finished goroutines' stacks kept for reuse (bounds retained memory).
-const MAX_POOLED_STACKS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Signal {
@@ -50,7 +50,7 @@ const PARKED: u8 = 2;
 const NOTIFIED: u8 = 3;
 const DONE: u8 = 4;
 
-type Co = Coroutine<(), Signal, ()>;
+type Co = Coroutine<(), Signal, (), ArenaStack>;
 type Body = Box<dyn FnOnce()>;
 
 /// Cross-thread part of a worker: where foreign threads deliver wakeups.
@@ -99,6 +99,9 @@ impl Ord for Timer {
 }
 
 /// Worker-thread-local state. Never shared: it owns the (non-`Send`) coroutines.
+///
+/// Field order matters: fields drop top to bottom, and `arena` must be dropped
+/// last because every coroutine in `tasks` runs on memory it owns.
 struct Local {
     shared: Arc<WorkerShared>,
     ready: RefCell<VecDeque<Arc<TaskHandle>>>,
@@ -108,10 +111,12 @@ struct Local {
     /// Spawned-but-not-started bodies (no stack yet). Same indices as `tasks`.
     bodies: RefCell<Vec<Option<Body>>>,
     free: RefCell<Vec<usize>>,
-    stacks: RefCell<Vec<DefaultStack>>,
+    /// Stacks returned by finished goroutines, ready for reuse.
+    stacks: RefCell<Vec<ArenaStack>>,
     timers: RefCell<BinaryHeap<Timer>>,
     timer_seq: Cell<u64>,
     live: Cell<usize>,
+    arena: RefCell<Arena>,
 }
 
 thread_local! {
@@ -244,11 +249,11 @@ fn start(l: &Local, id: usize) -> Co {
     let f = l.bodies.borrow_mut()[id]
         .take()
         .expect("scheduled task has no body");
-    let stack = l
-        .stacks
-        .borrow_mut()
-        .pop()
-        .unwrap_or_else(|| DefaultStack::new(STACK_SIZE).expect("failed to allocate goroutine stack"));
+    let pooled = l.stacks.borrow_mut().pop();
+    let stack = match pooled {
+        Some(s) => s,
+        None => l.arena.borrow_mut().alloc(),
+    };
     Coroutine::with_stack(stack, move |y: &Yielder<(), Signal>, ()| {
         YIELDER.with(|c| c.set(y as *const Yielder<(), Signal>));
         f();
@@ -302,7 +307,7 @@ impl Drop for Reset {
         let local = LOCAL.with(|c| c.borrow_mut().take());
         if std::thread::panicking() {
             // Unwinding suspended coroutines while already panicking could
-            // double-panic; leak them instead.
+            // double-panic; leak them (and their stacks) instead.
             std::mem::forget(local);
         } else {
             drop(local);
@@ -363,6 +368,7 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
         timers: RefCell::new(BinaryHeap::new()),
         timer_seq: Cell::new(0),
         live: Cell::new(0),
+        arena: RefCell::new(Arena::new(STACK_SIZE)),
     });
     LOCAL.with(|c| {
         let mut slot = c.borrow_mut();
@@ -453,10 +459,7 @@ pub fn run_with<F: FnOnce() + 'static>(opts: Options, main: F) {
                 h.state.store(DONE, Release);
                 local.live.set(local.live.get() - 1);
                 local.free.borrow_mut().push(h.id);
-                let mut pool = local.stacks.borrow_mut();
-                if pool.len() < MAX_POOLED_STACKS {
-                    pool.push(co.into_stack());
-                }
+                local.stacks.borrow_mut().push(co.into_stack());
             }
         }
     }
@@ -677,6 +680,30 @@ mod tests {
                     }
                     c.set(c.get() + 1);
                 });
+            }
+        });
+        assert_eq!(count.get(), N);
+    }
+
+    #[test]
+    fn ten_thousand_parked_goroutines_all_wake() {
+        const N: usize = 10_000;
+        let wakers: Rc<RefCell<Vec<Waker>>> = Rc::new(RefCell::new(Vec::new()));
+        let count = Rc::new(Cell::new(0usize));
+        let (w, c) = (wakers.clone(), count.clone());
+        run(move || {
+            for _ in 0..N {
+                let (w, c) = (w.clone(), c.clone());
+                spawn(move || {
+                    w.borrow_mut().push(current_waker());
+                    park();
+                    c.set(c.get() + 1);
+                });
+            }
+            yield_now(); // everyone starts and parks
+            assert_eq!(w.borrow().len(), N);
+            for waker in w.borrow().iter() {
+                waker.wake();
             }
         });
         assert_eq!(count.get(), N);

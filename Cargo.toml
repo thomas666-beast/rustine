@@ -11,11 +11,11 @@ keywords = ["concurrency", "channels", "goroutine", "select"]
 categories = ["concurrency"]
 
 [features]
-# Experimental stackful-coroutine scheduler (see src/sched.rs).
-coroutines = ["dep:corosensei"]
+coroutines = ["dep:corosensei", "dep:libc"]
 
 [dependencies]
 corosensei = { version = "0.3", optional = true }
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"

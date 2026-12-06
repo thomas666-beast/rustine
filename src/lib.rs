@@ -5,9 +5,14 @@ pub mod runtime;
 pub mod select;
 pub mod selector;
 mod sync;
+
 #[cfg(feature = "coroutines")]
 pub mod sched;
+
 pub mod waiter;
+
+#[cfg(feature = "coroutines")]
+mod arena;
 
 pub use crate::runtime::{CloseOnDrop, JoinHandle, JoinSet, after, sleep};
 

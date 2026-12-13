@@ -4,7 +4,7 @@
 >
 > `rustine` is an **experiment**. It exists to study how close a Rust library can get to (or beat) Go's goroutines and channels in raw speed. It is not audited, not stable, has no API guarantees, uses `unsafe` code in the scheduler, and lacks features production code needs (multi-core scheduling, preemption, growable stacks). **Do not use it in production.** Benchmarks below were taken in a noisy virtual machine and should be read as rough indications, not as claims.
 
-Go-style concurrency for Rust: goroutines (`go!`), channels, `select!`, `sleep` and `after`, running on a small hand-built coroutine scheduler.
+Go-style concurrency for Rust: goroutines (`go!`), channels, `select!` (receive and send arms), `WaitGroup`, `defer!`, `sleep` and `after`, running on a small hand-built coroutine scheduler.
 
 ---
 
@@ -15,14 +15,16 @@ Go-style concurrency for Rust: goroutines (`go!`), channels, `select!`, `sleep` 
 3. [Features](#features)
 4. [Building and feature flags](#building-and-feature-flags)
 5. [Quick start](#quick-start)
-6. [How it works](#how-it-works)
-7. [Benchmarks](#benchmarks)
-8. [Detailed comparison with Go](#detailed-comparison-with-go)
-9. [Limitations](#limitations)
-10. [Platform support](#platform-support)
-11. [Lessons learned](#lessons-learned)
-12. [Running tests and benchmarks](#running-tests-and-benchmarks)
-13. [Roadmap](#roadmap)
+6. [Examples](#examples)
+7. [How it works](#how-it-works)
+8. [Benchmarks](#benchmarks)
+9. [Detailed comparison with Go](#detailed-comparison-with-go)
+10. [Limitations](#limitations)
+11. [Platform support](#platform-support)
+12. [Lessons learned](#lessons-learned)
+13. [Running tests and benchmarks](#running-tests-and-benchmarks)
+14. [Roadmap](#roadmap)
+15. [License](#license)
 
 ---
 
@@ -42,8 +44,9 @@ Go-style concurrency for Rust: goroutines (`go!`), channels, `select!`, `sleep` 
 |---|---|
 | Goroutines on a single-threaded coroutine scheduler | Working (`coroutines` feature) |
 | Channels with waiter-based blocking | Working |
-| `select!` with receive arms | Working |
-| `select!` with send arms | **Not implemented** |
+| `select!` with receive arms and a `_` default arm | Working |
+| `select!` with send arms (`c <- x`) | Working, with one limit: a send arm only sees receivers parked in a plain `recv` (see [Limitations](#limitations)) |
+| `WaitGroup`, `defer!` | Working |
 | `sleep`, `after`, timers | Working |
 | Deadlock detection ("all goroutines are asleep") | Working |
 | Multi-core scheduling | **Not implemented** |
@@ -55,7 +58,9 @@ Go-style concurrency for Rust: goroutines (`go!`), channels, `select!`, `sleep` 
 
 - **`go!`** starts a goroutine on the scheduler.
 - **Channels** that block by parking the goroutine, not by spinning or blocking the OS thread.
-- **`select!`** over several channel operations. It polls every arm first and only registers a selector if none is ready.
+- **`select!`** over several channel operations, with Go's syntax for both directions. It polls every arm first and only registers a selector if none is ready. Arm bodies run in the caller's scope, so `break`, `continue`, `return` and `?` work inside them.
+- **`WaitGroup`** with `add`, `done` and `wait`, like Go's `sync.WaitGroup`.
+- **`defer!`** runs a block when the enclosing scope exits.
 - **`sleep(duration)`** parks only the calling goroutine; others keep running.
 - **`after(duration)`** gives a timer-driven wakeup.
 - **Deadlock detection** like Go's: if goroutines are alive but none can run and no timer is pending, `run` panics with an "all goroutines are asleep - deadlock!" message. It can be turned off for programs where other OS threads may still wake goroutines.
@@ -103,7 +108,61 @@ fn main() {
 
 `run` returns when every goroutine has finished. Closures passed to `spawn` do **not** need to be `Send`, because a goroutine never leaves the thread that created it.
 
-> The `go!` macro, channels and `select!` sit on top of this scheduler. Check their exact names and signatures in the crate docs (`cargo doc --open --features coroutines`) before copying examples.
+The `go!` macro, channels and `select!` sit on top of this. Here is Go's Fibonacci-with-`select` example (`examples/fibonacci.rs`):
+
+```rust
+use rustine::prelude::*;
+
+fn fibonacci(c: Sender<u64>, quit: Receiver<i32>) {
+    let (mut x, mut y) = (0u64, 1u64);
+    loop {
+        select! {
+            c <- x => { (x, y) = (y, x + y); },
+            _q = quit => { println!("quit"); return; }
+        }
+    }
+}
+
+fn main() {
+    let (c_tx, c_rx) = chan!(u64);
+    let (quit_tx, quit_rx) = chan!(i32);
+    go!(move || {
+        for _ in 0..10 {
+            println!("{}", c_rx.recv().unwrap());
+        }
+        quit_tx.send(0);
+    });
+    fibonacci(c_tx, quit_rx);
+}
+```
+
+### `select!` syntax
+
+```rust
+select! {
+    v = rx => { /* received v */ },
+    tx <- value => { /* value was sent */ },
+    _ => { /* nothing ready; the macro never blocks when this arm exists */ }
+}
+```
+
+- The value in a send arm is evaluated once, before any arm is polled, as in Go.
+- The channel in a send arm must be a plain identifier (bind a field to a local first).
+- Without a `_` arm the macro blocks, and panics if every channel is closed.
+- Sending on a closed channel panics, as in Go.
+- At most 16 arms.
+
+## Examples
+
+```
+cargo run --release --features coroutines --example defer
+cargo run --release --features coroutines --example goroutine
+cargo run --release --features coroutines --example say
+cargo run --release --features coroutines --example fibonacci
+cargo run --release --features coroutines --example many -- 10000
+```
+
+`say` is Go's `say("world")` / `say("hello")` program using `WaitGroup`. Note that the order of "hello" and "world" within each 100 ms tick is not guaranteed, as in Go.
 
 ---
 
@@ -144,11 +203,17 @@ A blocked goroutine **parks**: it suspends and is *not* put back on the ready qu
 - A wake from the same worker thread pushes directly onto the ready queue with no lock.
 - A wake from another thread goes through a mutex-protected inbox. The run loop only takes that lock when an atomic `pending` flag says something is waiting.
 
-### 5. Timers
+### 5. Channels and `select!`
+
+A channel keeps three wait queues: receivers waiting for data, buffered senders waiting for space, and unbuffered senders waiting for their value to be taken. `select!` registers a `Selector` on each channel it watches. Any change that could unblock an arm bumps the selector's generation counter and wakes it. The protocol is: read the generation, poll every arm, and only if all are pending wait on the observed generation. A signal after the read makes the wait return immediately, so wakeups are not lost.
+
+A send arm polls with `try_send`. On a buffered channel it is ready when there is space. On an unbuffered channel it is ready only if a receiver is already parked and unclaimed. A parked receiver, freed buffer space, a closed channel and a dropped last receiver all signal waiting selectors.
+
+### 6. Timers
 
 `sleep` and `wake_at` push into a per-worker binary heap ordered by deadline. The run loop checks the heap each iteration, and an idle worker sleeps exactly until the earliest deadline. Wakeups can be spurious, so `sleep` re-checks the clock in a loop.
 
-### 6. Stacks
+### 7. Stacks
 
 - **Lazy.** A spawned goroutine owns no stack until it first runs. Its closure waits in a separate list, which keeps the switch path as simple as possible.
 - **Pooled.** When a goroutine finishes, its stack goes into a pool and is reused by the next one.
@@ -156,7 +221,7 @@ A blocked goroutine **parks**: it suspends and is *not* put back on the ready qu
 - **256 KiB of address space each.** Pages are committed lazily by the kernel, so an idle goroutine costs about one 4 KiB page.
 - **Transparent huge pages disabled.** On Linux the arena calls `madvise(MADV_NOHUGEPAGE)`. Without it, a system with THP set to `always` backed the arena with 2 MiB pages and 10,000 parked goroutines used 252–357 MiB instead of 44 MiB.
 
-### 7. Safety model
+### 8. Safety model
 
 The scheduler contains `unsafe` code in three places: the raw pointer to the current goroutine's yielder and task handle (thread-locals), the custom `Stack` implementation, and the `mmap` calls. Each has a `SAFETY` comment explaining its invariants. A coroutine never leaves its worker thread, and only the atomics-and-mutex `Waker` crosses threads. This code has not been audited. See the warning at the top.
 
@@ -170,6 +235,7 @@ The scheduler contains `unsafe` code in three places: the raw pointer to the cur
 - Everything ran in a **virtual machine** with the source on a mounted HDD. Disk speed affects build time, not a running benchmark, but VM scheduling noise does move results by 10–25% between runs. Earlier measurements in this project shifted by that much between sessions, so **only compare numbers taken in the same session.**
 - Go's scheduler can use several CPUs. Where noted, Go was run with 1 and 2 CPUs; rustine always uses one.
 - Memory figures are not like-for-like: rustine reports resident set size (RSS), while the Go program reported the runtime's `Sys` and `StackInuse` counters.
+- The Go numbers in the table are from an earlier session and were **not** re-run alongside the latest rustine numbers.
 
 ### Results (latest)
 
@@ -178,9 +244,9 @@ The scheduler contains `unsafe` code in three places: the raw pointer to the cur
 | Context switch, 200k yields (`sched/yield_switch`) | 2.43 ms total, about 12 ns per switch | not measured |
 | Spawn 10,000 goroutines (`spawn_10k`) | 1.30 ms (about 130 ns each) | 6.67 ms (1 CPU), 3.77 ms (2 CPU) |
 | Spawn 10,000 with stack reuse (`spawn_reused_10k`) | 0.78 ms (about 78 ns each) | not measured |
-| Unbuffered channel ping-pong | ahead of Go in the earlier run; not re-run after the latest changes | 3.15 ms/op |
-| Buffered channel, 1 producer, 1 consumer | ahead of Go in the earlier run; not re-run after the latest changes | 3.43 ms/op |
-| `select` | 6.53 ms (improved from about 12.9 ms) | not re-measured |
+| Unbuffered channel ping-pong | 2.10 ms (after send arms) | 3.15 ms/op (earlier session) |
+| Buffered channel, 1 producer, 1 consumer | 3.63 ms (after send arms) | 3.43 ms/op (earlier session) |
+| `select`, 2 channels | 7.77 ms (after send arms; 6.53 ms before) | not re-measured |
 | Park 10,000 goroutines: time | 53–64 ms | about 13 ms |
 | Park 10,000 goroutines: memory | 43–44 MiB resident | 35 MiB `Sys`, 20 MiB `StackInuse` |
 
@@ -188,7 +254,7 @@ Reading the table:
 
 - **Spawning is where rustine wins clearly:** about 5× faster than Go on one CPU and about 3× on two. A new goroutine costs a slab slot, a boxed closure and an `Arc`, and the stack is only allocated when the goroutine first runs.
 - **Switching is very cheap** at about 12 ns, but there is no matching Go number in this table, so no ratio is claimed.
-- **Channel results are older.** They were measured before lazy stacks, timers and the arena were added, and they have not been re-run since.
+- **Channel results moved after adding send arms.** Criterion reported the buffered case about 32% slower, ping-pong about 10% slower and select about 36% slower than its previously saved runs. Those comparisons are against older saved baselines in a noisy VM, not a same-session A/B test, so the size of any real regression is unknown. Ping-pong is still ahead of the old Go figure; buffered is roughly level with it.
 - **Parking many goroutines is where rustine loses.** About 5–6 µs per goroutine, against about 1.3 µs for Go. Even after the arena cut system calls from three per goroutine to about one, total time did not change, so the remaining cost is probably the guard-page `mprotect` plus a page fault on each first-touched stack. This has not been profiled.
 
 ### Memory: the floor
@@ -207,6 +273,7 @@ Each parked goroutine touches at least one 4 KiB page for its stack. At 10,000 g
 | Lazy stacks (stack on first run) | Spawn does no stack work |
 | Arena with lazy guard pages | System calls per new stack 3 → about 1 |
 | `MADV_NOHUGEPAGE` | Parked memory 252–357 MiB → 44 MiB |
+| `select!` send arms | New feature; channel benchmark impact under investigation |
 
 ---
 
@@ -225,7 +292,7 @@ Each parked goroutine touches at least one 4 KiB page for its stack. At 10,000 g
 | Context switch | A few tens of nanoseconds in the runtime | About 12 ns |
 | Park many goroutines at once | Fast (about 13 ms for 10,000) | Slower (about 55 ms for 10,000) |
 | Channels | Built in, unbuffered and buffered | Waiter-based, park the goroutine |
-| `select` | Receive and send arms, `default` | Receive arms only |
+| `select` | Receive and send arms, `default` | Receive and send arms, `_` default arm; a send arm does not yet pair with a receiver waiting inside another `select!` |
 | Timers | Runtime timer heap per P | Per-worker deadline heap |
 | Deadlock detection | "all goroutines are asleep" fatal error | Same message, as a panic |
 | Closure captures | Anything (garbage collected) | Any value, including `!Send`, because goroutines never migrate |
@@ -258,7 +325,8 @@ A microbenchmark of spawn or yield on one core measures what rustine was built t
 - **Cooperative.** A goroutine that loops without yielding starves all the others.
 - **A blocking call blocks everything.** Calling a blocking function (file I/O, `std::thread::sleep`, a blocking socket read) inside a goroutine stalls the whole scheduler. Use `sleep` from this crate instead.
 - **Fixed stacks.** Deep recursion or large stack arrays can overflow the 256 KiB stack, which kills the process through the guard page.
-- **No `select!` send arms.**
+- **`select!` send arms see only parked `recv` calls on unbuffered channels.** A send arm is ready when a receiver is already parked in a plain `recv`. If the receiver is itself waiting inside another `select!` receive arm on the same unbuffered channel, neither side sees the other as ready, and both wait forever. Buffered channels are not affected.
+- **`select!` send arms panic when no receiver remains.** Sending on a closed channel, or on a channel whose receivers have all been dropped, panics.
 - **Memory is retained until `run` returns.** Stack pages touched by a goroutine stay resident after it finishes, until the arena is dropped.
 - **Mapping count.** Each stack uses two kernel mappings (guard and usable region). With Linux's default `vm.max_map_count` of 65,530, that caps live goroutines near 32,000 unless the limit is raised.
 - **Panics.** If a goroutine panics, suspended coroutines are leaked (their stacks are not unwound) to avoid a double panic.
@@ -279,11 +347,14 @@ A microbenchmark of spawn or yield on one core measures what rustine was built t
 - **A removed system call isn't always a faster program.** The arena cut system calls to a third, yet parking 10,000 goroutines took the same time.
 - **Benchmark noise is real.** The same code measured 3.2 ms and 5.6 ms in different sessions of the same VM. Always run the control in the same session.
 - **Measure before theorizing.** The timer check was the first suspect for the slowdown; disabling it changed nothing.
+- **Arm bodies in the caller's scope beat closures.** Running `select!` arm bodies inline (instead of in closures) lets `break`, `return` and `?` work inside them, which makes Go programs translate almost line for line.
 
 ## Running tests and benchmarks
 
 ```
+cargo fmt
 cargo test   --features coroutines
+cargo test   --doc
 cargo clippy --all-targets --features coroutines -- -D warnings
 
 # scheduler benchmarks
@@ -297,15 +368,25 @@ cargo build --release --features coroutines --example many
 ./target/release/examples/many 10000
 ```
 
+To compare two versions of the code, use Criterion baselines in the same session:
+
+```
+git checkout <old>
+cargo bench --features coroutines --bench goroutines -- --save-baseline before
+git checkout <new>
+cargo bench --features coroutines --bench goroutines -- --baseline before
+```
+
 To compare with Go, run the equivalent Go benchmark in the same shell session, since VM noise between sessions can exceed the differences you are measuring.
 
 ## Roadmap
 
 Ideas, not promises:
 
-- Re-run all channel benchmarks against the current scheduler and record them.
+- A same-session A/B run of the channel and select benchmarks, before and after send arms, to see whether the reported slowdown is real.
+- `select!` send arms that pair with receivers waiting inside another `select!` (a waiter queue with an atomic "fired" flag, so only one arm of each select can win).
+- `loom` tests for the send-arm wakeup path.
 - Profile the parked-goroutine path (`perf record`) to find why 10,000 parks take about 4× longer than Go.
-- `select!` send arms.
 - Multi-threaded scheduling with work stealing.
 - Growable or segmented stacks, which is the only way to approach Go's memory per goroutine.
 - Keep the arena across `run` calls so repeated runs skip `mmap` and `munmap`.
@@ -313,4 +394,4 @@ Ideas, not promises:
 
 ## License
 
-Add your license here.
+Licensed under either of MIT or Apache-2.0, at your option (see `license` in `Cargo.toml`). Add the `LICENSE-MIT` and `LICENSE-APACHE` files before publishing.

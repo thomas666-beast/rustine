@@ -6,7 +6,7 @@ rust-version = "1.85"
 description = "Go-style concurrency for Rust: goroutines, channels, select, defer."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-# repository = "https://github.com/<you>/rustine"   # add before publishing
+# repository = "https://github.com/thomas666-beast/rustine"
 keywords = ["concurrency", "channels", "goroutine", "select"]
 categories = ["concurrency"]
 

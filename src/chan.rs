@@ -171,6 +171,10 @@ fn block_on<'a, T>(
     let id = g.next_wid;
     g.next_wid += 1;
     g.queue(q).push_back((id, Waiter::current()));
+    if matches!(q, Q::Recv) {
+        // A `select!` send arm may now be able to hand off to this receiver.
+        g.wake_selectors();
+    }
     drop(g);
     waiter::park();
     let mut g = sh.lock();
@@ -248,13 +252,29 @@ impl<T> Drop for Receiver<T> {
         g.receivers -= 1;
         if g.receivers == 0 {
             // Blocked senders must observe the disconnect.
+            g.wake_selectors();
             g.wake_all(Q::Send);
             g.wake_all(Q::Ack);
         }
     }
 }
 
+/// Register `selector` on a channel. Dead registrations are pruned here, so the
+/// list stays bounded by the number of live selectors even if nothing is sent.
+fn watch<T>(sh: &Shared<T>, selector: &Selector) {
+    let mut g = sh.lock();
+    g.selectors.retain(|x| x.is_alive());
+    if !g.selectors.iter().any(|x| x.same(selector.shared())) {
+        g.selectors.push(SelRef::new(selector.shared()));
+    }
+}
+
 impl<T> Sender<T> {
+    /// Signal `selector` whenever a send on this channel may become possible.
+    pub fn watch_selector(&self, selector: &Selector) {
+        watch(&self.shared, selector);
+    }
+
     /// Blocking send. Panics if the channel is closed (Go semantics).
     pub fn send(&self, value: T) {
         if self.send_checked(value).is_err() {
@@ -363,6 +383,8 @@ impl<T> Receiver<T> {
                     g.wake_all(Q::Ack);
                 } else {
                     g.wake_one(Q::Send);
+                    // Buffer space freed: a `select!` send arm may proceed.
+                    g.wake_selectors();
                 }
                 return Ok(v);
             }
@@ -376,14 +398,9 @@ impl<T> Receiver<T> {
         }
     }
 
-    /// Register `selector`. Dead registrations are pruned here, so the list
-    /// stays bounded by the number of live selectors even if nothing is sent.
+    /// Signal `selector` whenever a receive on this channel may succeed.
     pub fn watch_selector(&self, selector: &Selector) {
-        let mut g = self.shared.lock();
-        g.selectors.retain(|x| x.is_alive());
-        if !g.selectors.iter().any(|x| x.same(selector.shared())) {
-            g.selectors.push(SelRef::new(selector.shared()));
-        }
+        watch(&self.shared, selector);
     }
 }
 

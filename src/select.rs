@@ -3,6 +3,9 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::chan::{Receiver, Sender, TryRecvError, TrySendError};
+use crate::selector::Selector;
+
 /// Per-thread xorshift64*: no shared atomic on the hot path.
 fn next_u64() -> u64 {
     static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
@@ -30,6 +33,77 @@ pub fn shuffle(v: &mut [usize]) {
     for i in (1..v.len()).rev() {
         let j = ((next_u64() as u128 * (i as u128 + 1)) >> 64) as usize;
         v.swap(i, j);
+    }
+}
+
+/// Result of polling one `select!` arm.
+#[doc(hidden)]
+pub enum Poll {
+    Ready,
+    Pending,
+    Closed,
+}
+
+/// One arm of a `select!`: a receive or a send. Used by the macro only.
+#[doc(hidden)]
+pub trait Arm {
+    /// State kept between polls (the value a send arm still has to send).
+    type Pending;
+    /// What the arm body binds when it fires.
+    type Out;
+    fn poll(&self, pending: &mut Self::Pending, out: &mut Option<Self::Out>) -> Poll;
+    fn watch(&self, sel: &Selector);
+}
+
+#[doc(hidden)]
+pub struct RecvArm<'a, T>(pub &'a Receiver<T>);
+
+#[doc(hidden)]
+pub struct SendArm<'a, T>(pub &'a Sender<T>);
+
+impl<T> Arm for RecvArm<'_, T> {
+    type Pending = ();
+    type Out = T;
+
+    fn poll(&self, _: &mut (), out: &mut Option<T>) -> Poll {
+        match self.0.try_recv() {
+            Ok(v) => {
+                *out = Some(v);
+                Poll::Ready
+            }
+            Err(TryRecvError::Empty) => Poll::Pending,
+            Err(TryRecvError::Closed) => Poll::Closed,
+        }
+    }
+
+    fn watch(&self, sel: &Selector) {
+        self.0.watch_selector(sel);
+    }
+}
+
+impl<T> Arm for SendArm<'_, T> {
+    type Pending = Option<T>;
+    type Out = ();
+
+    fn poll(&self, pending: &mut Option<T>, out: &mut Option<()>) -> Poll {
+        let Some(v) = pending.take() else {
+            return Poll::Closed;
+        };
+        match self.0.try_send(v) {
+            Ok(()) => {
+                *out = Some(());
+                Poll::Ready
+            }
+            Err(TrySendError::Full(v)) => {
+                *pending = Some(v);
+                Poll::Pending
+            }
+            Err(TrySendError::Closed(_)) => panic!("send on closed rustine channel"),
+        }
+    }
+
+    fn watch(&self, sel: &Selector) {
+        self.0.watch_selector(sel);
     }
 }
 
@@ -196,5 +270,62 @@ mod tests {
         let got = select! { v = rx => { v } };
         assert_eq!(got, 1);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn select_send_buffered() {
+        let (tx, rx) = chan!(u8, 1);
+        let hit = select! { tx <- 7 => { true }, };
+        assert!(hit);
+        assert_eq!(rx.recv().unwrap(), 7);
+    }
+
+    #[test]
+    fn select_send_waits_for_parked_receiver() {
+        let (tx, rx) = chan!(u8);
+        let h = go!(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            rx.recv().unwrap()
+        });
+        select! { tx <- 9 => {}, }
+        assert_eq!(h.join().unwrap(), 9);
+    }
+
+    #[test]
+    fn select_send_loses_to_ready_quit() {
+        let (c_tx, _c_rx) = chan!(u8);
+        let (q_tx, q_rx) = chan!(u8, 1);
+        q_tx.try_send(1).unwrap();
+        let quit = select! { c_tx <- 1 => { false }, _q = q_rx => { true } };
+        assert!(quit);
+    }
+
+    #[test]
+    #[should_panic(expected = "closed rustine channel")]
+    fn select_send_on_closed_panics() {
+        let (tx, _rx) = chan!(u8, 1);
+        tx.close();
+        select! { tx <- 1 => {}, }
+    }
+
+    #[test]
+    fn select_go_fibonacci() {
+        for _ in 0..200 {
+            let (c_tx, c_rx) = chan!(u64);
+            let (q_tx, q_rx) = chan!(i32);
+            let h = go!(move || {
+                let v: Vec<u64> = (0..10).map(|_| c_rx.recv().unwrap()).collect();
+                q_tx.send(0);
+                v
+            });
+            let (mut x, mut y) = (0u64, 1u64);
+            loop {
+                select! {
+                    c_tx <- x => { (x, y) = (y, x + y); },
+                    _q = q_rx => { break; }
+                }
+            }
+            assert_eq!(h.join().unwrap(), vec![0, 1, 1, 2, 3, 5, 8, 13, 21, 34]);
+        }
     }
 }

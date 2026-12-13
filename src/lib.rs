@@ -5,6 +5,7 @@ pub mod runtime;
 pub mod select;
 pub mod selector;
 mod sync;
+pub mod waitgroup;
 
 #[cfg(feature = "coroutines")]
 pub mod sched;
@@ -31,11 +32,24 @@ macro_rules! chan {
     };
 }
 
-/// Go-style `select!` over receivers (max 16 arms).
+/// Go-style `select!` over receive and send arms (max 16 arms).
+///
+/// ```ignore
+/// select! {
+///     v = rx => { /* received v */ },
+///     tx <- value => { /* value was sent */ },
+///     _ => { /* nothing ready (non-blocking) */ }
+/// }
+/// ```
 ///
 /// Arm bodies run in the caller's scope, not in closures, so `break`,
 /// `continue`, `return`, `?` and shared `&mut` captures all work. The macro
 /// evaluates to the value of the chosen arm (all arms must share one type).
+///
+/// Send values are evaluated once, before polling. The channel in a send arm
+/// must be a plain identifier. A send arm on an unbuffered channel is ready
+/// only if a receiver is already parked in `recv`; a receiver waiting inside
+/// another `select!` is not yet seen. Sending on a closed channel panics.
 ///
 /// Without a `_` arm it blocks, and panics if every channel is closed.
 /// With a `_` arm it never blocks; `_` runs when nothing is ready, including
@@ -44,19 +58,33 @@ macro_rules! chan {
 macro_rules! select {
     (@none $i:tt) => { None };
 
-    (@zip ($($done:tt)*) ($idx:tt $($idxs:tt)*)
-          (($v:ident, $rx:expr, $body:block) $($rest:tt)*) $wait:tt $idle:tt) => {
-        $crate::select!(@zip ($($done)* ($idx, $v, $rx, $body)) ($($idxs)*) ($($rest)*) $wait $idle)
+    // receive arm:  v = rx => { ... }
+    (@parse ($($done:tt)*) ($idx:tt $($idxs:tt)*)
+        $v:ident = $rx:expr => $body:block $(, $($rest:tt)*)?) => {
+        $crate::select!(@parse
+            ($($done)* ($idx, $v, $crate::select::RecvArm(&$rx), (), $body))
+            ($($idxs)*) $($($rest)*)?)
     };
-    (@zip ($($done:tt)*) ($($idxs:tt)*) () $wait:tt $idle:tt) => {
-        $crate::select!(@emit ($($done)*) $wait $idle)
+    // send arm:  tx <- value => { ... }
+    (@parse ($($done:tt)*) ($idx:tt $($idxs:tt)*)
+        $tx:ident <- $val:expr => $body:block $(, $($rest:tt)*)?) => {
+        $crate::select!(@parse
+            ($($done)* ($idx, _, $crate::select::SendArm(&$tx), Some($val), $body))
+            ($($idxs)*) $($($rest)*)?)
+    };
+    (@parse ($($done:tt)*) ($($idxs:tt)*) _ => $default:block $(,)?) => {
+        $crate::select!(@emit ($($done)*) false $default)
+    };
+    (@parse ($($done:tt)*) ($($idxs:tt)*)) => {
+        $crate::select!(@emit ($($done)*) true { unreachable!() })
     };
 
-    (@emit ($(($idx:tt, $v:ident, $rx:expr, $body:block))+) $wait:tt $idle:tt) => {{
-        let rxs = ($(&$rx,)+);
-        let mut vals = ($($crate::select!(@none $idx),)+);
+    (@emit ($(($idx:tt, $v:pat, $arm:expr, $pend:expr, $body:block))+) $wait:tt $idle:tt) => {{
+        let arms = ($($arm,)+);
+        let mut pend = ($($pend,)+);
+        let mut outs = ($($crate::select!(@none $idx),)+);
         let mut order = [$($idx),+];
-        // Created lazily: only if every arm is empty and we have to block.
+        // Created lazily: only if every arm is pending and we have to block.
         let mut selector: ::core::option::Option<$crate::selector::Selector> =
             ::core::option::Option::None;
 
@@ -65,24 +93,23 @@ macro_rules! select {
             // Read before polling so a signal after this point is never missed.
             let generation_before = selector.as_ref().map_or(0, |s| s.generation());
             $crate::select::shuffle(&mut order);
-            let mut any_empty = false;
+            let mut any_pending = false;
             for &i in order.iter() {
                 match i {
                     $(
-                        $idx => match rxs.$idx.try_recv() {
-                            Ok(v) => {
-                                vals.$idx = Some(v);
-                                break 'sel Some($idx);
-                            }
-                            Err($crate::chan::TryRecvError::Empty) => any_empty = true,
-                            Err($crate::chan::TryRecvError::Closed) => {}
+                        $idx => match $crate::select::Arm::poll(
+                            &arms.$idx, &mut pend.$idx, &mut outs.$idx,
+                        ) {
+                            $crate::select::Poll::Ready => break 'sel Some($idx),
+                            $crate::select::Poll::Pending => any_pending = true,
+                            $crate::select::Poll::Closed => {}
                         },
                     )+
                     _ => unreachable!(),
                 }
             }
             if $wait {
-                if !any_empty {
+                if !any_pending {
                     panic!("select! on all-closed channels");
                 }
                 match selector.as_ref() {
@@ -90,7 +117,7 @@ macro_rules! select {
                     ::core::option::Option::None => {
                         // Register, then loop to poll again before sleeping.
                         let s = $crate::selector::Selector::new();
-                        $( rxs.$idx.watch_selector(&s); )+
+                        $( $crate::select::Arm::watch(&arms.$idx, &s); )+
                         selector = ::core::option::Option::Some(s);
                     }
                 }
@@ -102,7 +129,7 @@ macro_rules! select {
         match picked {
             $(
                 Some($idx) => {
-                    let $v = vals.$idx.take().expect("select arm value");
+                    let $v = outs.$idx.take().expect("select arm value");
                     $body
                 }
             )+
@@ -111,13 +138,8 @@ macro_rules! select {
         }
     }};
 
-    ($($v:ident = $rx:expr => $body:block),+ $(,)? _ => $default:block $(,)?) => {
-        $crate::select!(@zip () (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
-            ($(($v, $rx, $body))+) false $default)
-    };
-    ($($v:ident = $rx:expr => $body:block),+ $(,)?) => {
-        $crate::select!(@zip () (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
-            ($(($v, $rx, $body))+) true { unreachable!() })
+    ($($t:tt)+) => {
+        $crate::select!(@parse () (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) $($t)+)
     };
 }
 
@@ -135,6 +157,7 @@ pub mod prelude {
     };
     pub use crate::runtime::{CloseOnDrop, JoinHandle, JoinSet};
     pub use crate::selector::Selector;
+    pub use crate::waitgroup::WaitGroup;
     pub use crate::{chan, defer, go, select};
 }
 
